@@ -1134,6 +1134,17 @@ extern "C" {
     // and is not necessary to call it explicitly in most cases
     LLAMA_API void llama_synchronize(struct llama_context * ctx);
 
+    // DuckLLM: idle-time warm of the MoE cache (--moe-cache-mib), call between decodes
+    enum llama_moe_warm_source {
+        LLAMA_MOE_WARM_PROMPT  = 0, // experts used by the last prompt (large batches since the last decode)
+        LLAMA_MOE_WARM_HISTORY = 1, // experts with the highest decayed use frequency
+        LLAMA_MOE_WARM_LIST    = 2, // explicit (layer, expert) pairs, best first
+    };
+    // uploads at most max_bytes, replacing at most max_frac of the cache slots
+    // returns the number of experts uploaded, -1 if the context has no MoE cache
+    LLAMA_API int64_t llama_moe_cache_warm(struct llama_context * ctx, int32_t source, size_t max_bytes, float max_frac,
+                                           const int32_t * list, size_t n_list);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.

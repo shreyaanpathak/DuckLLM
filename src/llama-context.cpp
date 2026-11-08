@@ -3017,12 +3017,18 @@ bool llama_context::sched_copy_experts(ggml_backend_t backend, const ggml_tensor
         ggml_backend_synchronize(backend);
 
         st.used.assign(n_expert, false);
+        st.ids_compact.clear();
         for (int64_t i1 = 0; i1 < ids->ne[1]; i1++) {
             for (int64_t i0 = 0; i0 < ids->ne[0]; i0++) {
                 const int32_t id = st.ids_data[i1*ids->nb[1]/sizeof(int32_t) + i0*ids->nb[0]/sizeof(int32_t)];
                 GGML_ASSERT(id >= 0 && id < n_expert);
                 st.used[id] = true;
+                st.ids_compact.push_back(id);
             }
+        }
+        // DuckLLM: the prompt's experts, for an idle-time warm of the MoE cache
+        if (lctx->moe_cache) {
+            lctx->moe_cache->note_batch(src, st.ids_compact.data(), st.ids_compact.size());
         }
 
         st.ids = ids;
@@ -4482,6 +4488,18 @@ bool llama_get_causal_attn(const llama_context * ctx) {
 
 void llama_set_warmup(llama_context * ctx, bool warmup) {
     ctx->set_warmup(warmup);
+}
+
+int64_t llama_context::moe_cache_warm(int32_t source, size_t max_bytes, float max_frac, const int32_t * list, size_t n_list) {
+    if (!moe_cache) {
+        return -1;
+    }
+    synchronize();
+    return moe_cache->warm(source, max_bytes, max_frac, list, n_list);
+}
+
+int64_t llama_moe_cache_warm(llama_context * ctx, int32_t source, size_t max_bytes, float max_frac, const int32_t * list, size_t n_list) {
+    return ctx->moe_cache_warm(source, max_bytes, max_frac, list, n_list);
 }
 
 void llama_synchronize(llama_context * ctx) {

@@ -43,6 +43,15 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
+    // DuckLLM: the experts of host weight w selected by a large batch (prompt processing), for warm(LLAMA_MOE_WARM_PROMPT)
+    void note_batch(const ggml_tensor * w, const int32_t * ids, size_t n_ids);
+
+    // DuckLLM: upload likely experts into the cache, only between graph computations (idle time)
+    // source: see llama_moe_warm_source; list: (layer, expert) pairs, best first, for LLAMA_MOE_WARM_LIST
+    // at most max_bytes are uploaded and at most max_frac of the slots of each group are replaced
+    // returns the number of experts uploaded
+    int64_t warm(int32_t source, size_t max_bytes, float max_frac, const int32_t * list, size_t n_list);
+
 private:
     struct impl;
     std::unique_ptr<impl> pimpl;

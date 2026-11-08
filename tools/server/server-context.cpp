@@ -3353,6 +3353,29 @@ private:
                     res->t_ms     = t_restore_ms;
                     queue_results.send(std::move(res));
                 } break;
+            case SERVER_TASK_TYPE_MOE_WARM:
+                {
+                    auto res = std::make_unique<server_task_result_moe_warm>();
+                    res->id = task.id;
+                    const auto & w = task.moe_warm;
+                    bool busy = false;
+                    for (server_slot & slot : slots) {
+                        busy |= slot.is_processing();
+                    }
+                    if (busy && w.if_idle) {
+                        res->data = json { { "skipped", "busy" } };
+                    } else {
+                        const int64_t t0 = ggml_time_us();
+                        const int64_t n = llama_moe_cache_warm(ctx_tgt, w.source, w.max_bytes, w.max_frac,
+                            w.list.data(), w.list.size()/2);
+                        res->data = json {
+                            { "uploaded", n },
+                            { "ms", (ggml_time_us() - t0)/1000.0 },
+                        };
+                        SRV_INF("moe-cache warm: source %d, %lld experts in %.1f ms\n", w.source, (long long) n, (ggml_time_us() - t0)/1000.0);
+                    }
+                    queue_results.send(std::move(res));
+                } break;
             case SERVER_TASK_TYPE_SLOT_ERASE:
                 {
                     const int id_slot = task.slot_action.id_slot;
@@ -5895,6 +5918,41 @@ void server_routes::init_routes() {
         }
 
         res->error(format_error_response("Invalid action", ERROR_TYPE_INVALID_REQUEST));
+        return res;
+    };
+
+    // DuckLLM: POST /moe-cache/warm {"source": "prompt"|"history"|"list", "max_mib": N, "max_frac": F, "if_idle": true,
+    //                                "experts": [[layer, expert], ...]}
+    this->post_moe_cache_warm = [this](const server_http_req & req) {
+        auto res = create_response();
+        auto & rd = res->rd;
+        const json body = req.body.empty() ? json::object() : json::parse(req.body);
+        {
+            server_task task(SERVER_TASK_TYPE_MOE_WARM);
+            task.id = rd.get_new_id();
+            const std::string src = json_value(body, "source", std::string("prompt"));
+            task.moe_warm.source    = src == "history" ? LLAMA_MOE_WARM_HISTORY : src == "list" ? LLAMA_MOE_WARM_LIST : LLAMA_MOE_WARM_PROMPT;
+            task.moe_warm.max_bytes = (size_t) (json_value(body, "max_mib", 4096.0)*1024*1024);
+            task.moe_warm.max_frac  = json_value(body, "max_frac", 0.5f);
+            task.moe_warm.if_idle   = json_value(body, "if_idle", true);
+            if (body.contains("experts")) {
+                for (const auto & p : body.at("experts")) {
+                    task.moe_warm.list.push_back(p.at(0).get<int32_t>());
+                    task.moe_warm.list.push_back(p.at(1).get<int32_t>());
+                }
+            }
+            rd.post_task(std::move(task));
+        }
+        auto result = rd.next(req.should_stop);
+        if (!result) {
+            GGML_ASSERT(req.should_stop());
+            return res;
+        }
+        if (result->is_error()) {
+            res->error(result->to_json());
+            return res;
+        }
+        res->ok(result->to_json());
         return res;
     };
 

@@ -627,6 +627,11 @@ struct llama_moe_cache::impl {
     // LLAMA_MOE_CACHE_TRACE: the selected experts of each slot lookup, for a simulator of the cache
     FILE * trace = nullptr;
 
+    // DuckLLM: expert use counts of the large batches since the last decode, [n_layer][n_expert], see note_batch
+    std::vector<std::vector<uint32_t>> prompt_count;
+    bool decoded_since_batch = true;
+    stats stats_warm;
+
     // slot maps in host memory
     ggml_context_ptr ctx_host;
     ggml_backend_buffer_ptr buf_host;
@@ -1120,6 +1125,7 @@ struct llama_moe_cache::impl {
         GGML_ASSERT(sel->op == GGML_OP_RESHAPE); // of the [n_expert_used, n_tokens] ids, see build_moe_cache_slots
 
         const int32_t n_used = (int32_t) sel->src[0]->ne[0];
+        decoded_since_batch = true;
 
         ids.resize(ggml_nelements(sel));
         ggml_backend_tensor_get_async(backend, sel, ids.data(), 0, ggml_nbytes(sel));
@@ -1228,6 +1234,126 @@ struct llama_moe_cache::impl {
         return true;
     }
 
+    void note_batch(const ggml_tensor * w, const int32_t * ids_in, size_t n_ids) {
+        const auto it = bindings.find(w);
+        if (it == bindings.end()) {
+            return;
+        }
+        const int32_t il = it->second.il;
+        if (decoded_since_batch) {
+            // a new prompt: forget the previous one
+            prompt_count.assign(layers.size(), {});
+            decoded_since_batch = false;
+        }
+        auto & cnt = prompt_count[il];
+        const int32_t n_expert = (int32_t) layers[il].slot_map->ne[1];
+        cnt.resize(n_expert, 0);
+        for (size_t i = 0; i < n_ids; ++i) {
+            if (ids_in[i] >= 0 && ids_in[i] < n_expert) {
+                cnt[ids_in[i]]++;
+            }
+        }
+    }
+
+    int64_t warm(int32_t source, size_t max_bytes, float max_frac, const int32_t * list, size_t n_list) {
+        struct cand {
+            int32_t il;
+            int32_t e;
+            double  score;
+        };
+        std::vector<cand> cands;
+        for (size_t il = 0; il < layers.size(); ++il) {
+            const layer & l = layers[il];
+            if (l.ig < 0 || l.slot_map == nullptr) {
+                continue;
+            }
+            const group & g = groups[l.ig];
+            const int32_t n_expert = (int32_t) l.slot_map->ne[1];
+            if (source == 0) { // prompt: share of the prompt tokens that use the expert
+                if (il >= prompt_count.size() || prompt_count[il].empty()) {
+                    continue;
+                }
+                uint64_t tot = 0;
+                for (uint32_t c : prompt_count[il]) {
+                    tot += c;
+                }
+                for (int32_t e = 0; e < n_expert; ++e) {
+                    if (prompt_count[il][e] > 0) {
+                        cands.push_back({ (int32_t) il, e, (double) prompt_count[il][e]/tot });
+                    }
+                }
+            } else if (source == 1) { // history: decayed CRF
+                for (int32_t e = 0; e < n_expert; ++e) {
+                    const int32_t key = g.lru.make_key(il, e);
+                    if (g.lru.last_use[key] >= 0) {
+                        cands.push_back({ (int32_t) il, e, g.lru.decayed_crf(il, key) });
+                    }
+                }
+            }
+        }
+        if (source == 2) {
+            for (size_t i = 0; i < n_list; ++i) {
+                const int32_t il = list[2*i];
+                const int32_t e  = list[2*i + 1];
+                if (il >= 0 && il < (int32_t) layers.size() && layers[il].ig >= 0 && e >= 0 && e < layers[il].slot_map->ne[1]) {
+                    cands.push_back({ il, e, (double) (n_list - i) });
+                }
+            }
+        }
+        std::stable_sort(cands.begin(), cands.end(), [](const cand & a, const cand & b) { return a.score > b.score; });
+
+        // pick the uncached candidates within the budgets, then fill them layer by layer like a lookup
+        std::vector<std::vector<int32_t>> pick(layers.size());
+        std::vector<int32_t> n_pick(groups.size(), 0);
+        size_t bytes = 0;
+        for (const cand & c : cands) {
+            const layer & l = layers[c.il];
+            group & g = groups[l.ig];
+            if (g.lru.slot_map[c.il] == nullptr || g.lru.slot_map[c.il][c.e] < g.n_slots) {
+                continue; // cached
+            }
+            size_t sz = 0;
+            for (const ggml_tensor * w : l.experts) {
+                sz += w->nb[2];
+            }
+            if (bytes + sz > max_bytes || n_pick[l.ig] + 1 > (int32_t) (max_frac*g.n_slots)) {
+                continue;
+            }
+            bytes += sz;
+            n_pick[l.ig]++;
+            pick[c.il].push_back(c.e);
+        }
+
+        for (const device & d : devices) {
+            ggml_backend_synchronize(d.backend);
+        }
+        int64_t n_up = 0;
+        auto no_cpu = [](size_t) { return (size_t) 0; };
+        for (size_t il = 0; il < layers.size(); ++il) {
+            if (pick[il].empty()) {
+                continue;
+            }
+            layer & l = layers[il];
+            group & g = groups[l.ig];
+            size_t n_hit = 0;
+            // zero tokens: the clock does not advance, the experts get one use of CRF
+            if (!g.lru.plan((int32_t) il, pick[il].data(), pick[il].size(), 0, 1, 0, no_cpu, fills, cpu, n_hit)) {
+                continue;
+            }
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w = l.experts[ip];
+                const size_t es = w->nb[2];
+                for (const auto & f : fills) {
+                    ggml_backend_tensor_set(g.banks[ip], (const uint8_t *) w->data + f.expert*es, f.slot*es, es);
+                    stats_warm.bytes += es;
+                }
+            }
+            stats_warm.misses += fills.size();
+            n_up += (int64_t) fills.size();
+        }
+        return n_up;
+    }
+
     void log_stats() const {
         auto log = [](const char * name, const stats & st) {
             const size_t n = st.hits + st.misses;
@@ -1249,6 +1375,9 @@ struct llama_moe_cache::impl {
         }
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
+        if (stats_warm.misses > 0) {
+            LLAMA_LOG_INFO("llama_moe_cache: warm: %zu experts uploaded, %.2f MiB\n", stats_warm.misses, stats_warm.bytes/1024.0/1024.0);
+        }
         if (stats_copy.hits > 0) {
             LLAMA_LOG_INFO("llama_moe_cache: large batches: %zu experts copied from the cache, %.2f MiB\n", stats_copy.hits, stats_copy.bytes/1024.0/1024.0);
         }
@@ -1287,6 +1416,14 @@ bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
 
 int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
     return pimpl->copy_experts(backend, w, dst, e, last);
+}
+
+void llama_moe_cache::note_batch(const ggml_tensor * w, const int32_t * ids, size_t n_ids) {
+    pimpl->note_batch(w, ids, n_ids);
+}
+
+int64_t llama_moe_cache::warm(int32_t source, size_t max_bytes, float max_frac, const int32_t * list, size_t n_list) {
+    return pimpl->warm(source, max_bytes, max_frac, list, n_list);
 }
 
 std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown() const {

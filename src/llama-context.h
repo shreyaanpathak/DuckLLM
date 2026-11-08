@@ -273,6 +273,9 @@ public:
 
     bool set_sampler(llama_seq_id seq_id, llama_sampler * sampler);
 
+    // DuckLLM: see llama_moe_cache_warm
+    int64_t moe_cache_warm(int32_t source, size_t max_bytes, float max_frac, const int32_t * list, size_t n_list);
+
 private:
     llm_graph_result * get_gf_res_prev();
 
@@ -388,6 +391,7 @@ private:
         const ggml_tensor *  ids = nullptr;
         std::vector<int32_t> ids_data;
         std::vector<bool>    used;
+        std::vector<int32_t> ids_compact;
 
         void reset() {
             ids = nullptr;
