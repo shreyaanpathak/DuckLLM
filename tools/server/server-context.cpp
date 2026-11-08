@@ -3358,6 +3358,21 @@ private:
                     auto res = std::make_unique<server_task_result_moe_warm>();
                     res->id = task.id;
                     const auto & w = task.moe_warm;
+                    if (w.action == "control") {
+                        uint64_t st[9] = {};
+                        if (!llama_moe_cache_control(ctx_tgt, w.prefetch_k, st, w.reset, w.clear)) {
+                            res->data = json { { "error", "no MoE cache" } };
+                        } else {
+                            res->data = json {
+                                { "hits", st[0] }, { "misses", st[1] }, { "misses_cpu", st[2] }, { "uploaded_mib", st[3]/1048576.0 },
+                                { "hit_rate", st[0] + st[1] > 0 ? (double) st[0]/(st[0] + st[1]) : 0.0 },
+                                { "prefetched", st[4] }, { "prefetch_used", st[5] }, { "prefetched_mib", st[6]/1048576.0 },
+                                { "warmed", st[7] }, { "warmed_mib", st[8]/1048576.0 },
+                            };
+                        }
+                        queue_results.send(std::move(res));
+                        break;
+                    }
                     bool busy = false;
                     for (server_slot & slot : slots) {
                         busy |= slot.is_processing();
@@ -5935,6 +5950,10 @@ void server_routes::init_routes() {
             task.moe_warm.max_bytes = (size_t) (json_value(body, "max_mib", 4096.0)*1024*1024);
             task.moe_warm.max_frac  = json_value(body, "max_frac", 0.5f);
             task.moe_warm.if_idle   = json_value(body, "if_idle", true);
+            task.moe_warm.action    = json_value(body, "action", std::string("warm"));
+            task.moe_warm.prefetch_k = json_value(body, "prefetch_k", -1);
+            task.moe_warm.reset     = json_value(body, "reset", false);
+            task.moe_warm.clear     = json_value(body, "clear", false);
             if (body.contains("experts")) {
                 for (const auto & p : body.at("experts")) {
                     task.moe_warm.list.push_back(p.at(0).get<int32_t>());

@@ -43,6 +43,18 @@ public:
 
     std::map<ggml_backend_buffer_type_t, size_t> memory_breakdown() const;
 
+    // DuckLLM: experts of the next layer predicted per token and prefetched asynchronously, 0 = off (LLAMA_MOE_PREFETCH=k)
+    int32_t prefetch_k() const;
+
+    // DuckLLM: runtime prefetch width, 0 <= k <= prefetch_k() (the prediction stays in the graph)
+    void set_prefetch(int32_t k);
+
+    // DuckLLM: hits, misses, cpu, uploaded bytes (ubatch <= 8), prefetched experts, used, bytes, warmed experts, bytes
+    void get_stats(uint64_t out[9], bool reset);
+
+    // DuckLLM: forget all cached experts (as after loading), between graph computations
+    void clear();
+
     // DuckLLM: the experts of host weight w selected by a large batch (prompt processing), for warm(LLAMA_MOE_WARM_PROMPT)
     void note_batch(const ggml_tensor * w, const int32_t * ids, size_t n_ids);
 

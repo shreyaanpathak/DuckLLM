@@ -4498,6 +4498,27 @@ int64_t llama_context::moe_cache_warm(int32_t source, size_t max_bytes, float ma
     return moe_cache->warm(source, max_bytes, max_frac, list, n_list);
 }
 
+bool llama_context::moe_cache_control(int32_t prefetch_k, uint64_t stats[9], bool reset, bool clear) {
+    if (!moe_cache) {
+        return false;
+    }
+    synchronize();
+    if (clear) {
+        moe_cache->clear();
+    }
+    if (prefetch_k >= 0) {
+        moe_cache->set_prefetch(prefetch_k);
+    }
+    if (stats) {
+        moe_cache->get_stats(stats, reset);
+    }
+    return true;
+}
+
+bool llama_moe_cache_control(llama_context * ctx, int32_t prefetch_k, uint64_t * stats, bool reset, bool clear) {
+    return ctx->moe_cache_control(prefetch_k, stats, reset, clear);
+}
+
 int64_t llama_moe_cache_warm(llama_context * ctx, int32_t source, size_t max_bytes, float max_frac, const int32_t * list, size_t n_list) {
     return ctx->moe_cache_warm(source, max_bytes, max_frac, list, n_list);
 }

@@ -2419,7 +2419,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
     const std::array<ggml_tensor *, 4> exps = { up_exps, gate_exps, down_exps, gate_up_exps };
     const bool can_cpu_share = !weight_before_ffn && loras->empty() &&
         std::none_of(exps.begin(), exps.end(), [&](ggml_tensor * w) { return w != nullptr && hdmd != nullptr && hdmd->rot.count(w) > 0; });
-    const llm_graph_moe_cache_slots cache = build_moe_cache_slots(selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, can_cpu_share, il);
+    const llm_graph_moe_cache_slots cache = build_moe_cache_slots(cur, selected_experts, up_exps, gate_exps, down_exps, gate_up_exps, can_cpu_share, il);
 
     cur = ggml_reshape_3d(ctx0, cur, n_embd, 1, n_tokens);
 
@@ -2659,6 +2659,7 @@ ggml_tensor * llm_graph_context::build_moe_ffn(
 }
 
 llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
+         ggml_tensor * cur,
          ggml_tensor * selected_experts,
          ggml_tensor * up_exps,
          ggml_tensor * gate_exps,
@@ -2687,6 +2688,23 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
     }
     ids = ggml_reshape_1d(ctx0, ids, ggml_nelements(ids));
 
+    // DuckLLM: predict the next layer's experts by applying its router to this layer's MoE input (pre-gating),
+    // in the split that selects this layer's experts, so the lookup callback reads both and prefetches the next layer
+    // valid for models whose MoE input is rms_norm(x)*ffn_norm and whose next layer routes the same way
+    ggml_tensor * pred = nullptr;
+    if (moe_cache->prefetch_k() > 0 && selected_experts->ne[1] == 1 && il + 1 < (int) model.layers.size() &&
+            (model.arch == LLM_ARCH_QWEN3MOE)) {
+        const auto & lc = model.layers[il];
+        const auto & ln = model.layers[il + 1];
+        if (lc.ffn_norm && ln.ffn_norm && ln.ffn_gate_inp) {
+            ggml_tensor * x  = ggml_mul(ctx0, cur, ggml_div(ctx0, ln.ffn_norm, lc.ffn_norm));
+            ggml_tensor * lg = ggml_mul_mat(ctx0, ln.ffn_gate_inp, x); // [n_expert, 1]
+            pred = ggml_cont(ctx0, ggml_argsort_top_k(ctx0, lg, std::min<int64_t>(moe_cache->prefetch_k(), lg->ne[0])));
+            cb(pred, "ffn_moe_pred", il);
+            ggml_build_forward_expand(gf, pred);
+        }
+    }
+
     // the slot map is a host weight, so the scheduler starts a new split here and copies it with the copy callback
     // the callback reads the selected experts, uploads the missing ones and updates the slot map
     ggml_tensor * slots = ggml_get_rows(ctx0, slot_map, ids); // [1, n_expert_used*n_tokens]
@@ -2698,6 +2716,14 @@ llm_graph_moe_cache_slots llm_graph_context::build_moe_cache_slots(
 
     // add the lookup now: the transform of a Hadamard-folded expert reads host weights and would start its split first
     ggml_build_forward_expand(gf, slots);
+
+    // DuckLLM: a lookup of the prediction in the same split, so the copy callback finds it; its result is not used
+    if (pred != nullptr) {
+        ggml_tensor * pslots = ggml_get_rows(ctx0, slot_map, ggml_reshape_1d(ctx0, pred, ggml_nelements(pred)));
+        ggml_format_name(pslots, "ffn_moe_pred_slots-%d", il);
+        ggml_backend_sched_set_tensor_backend(sched, pslots, moe_cache->backend(il));
+        ggml_build_forward_expand(gf, pslots);
+    }
 
     // the misses computed from the host experts, read after the lookup has picked them
     ggml_tensor * cpu_ids = nullptr;

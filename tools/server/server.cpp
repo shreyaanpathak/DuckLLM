@@ -214,6 +214,7 @@ static void server_register_routes(server_http_context & ctx_http, server_routes
     ctx_http.post("/slots/:id_slot",           ex_wrapper(routes.post_slots));
     // DuckLLM: warm the MoE cache while the server is idle
     ctx_http.post("/moe-cache/warm",           ex_wrapper(routes.post_moe_cache_warm));
+    ctx_http.post("/moe-cache/control",        ex_wrapper(routes.post_moe_cache_warm)); // {"action": "control", ...}
 
     // Google Cloud Platform (Vertex AI) compat
     ctx_http.register_gcp_compat();

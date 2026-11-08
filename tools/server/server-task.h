@@ -210,6 +210,10 @@ struct server_task {
         float   max_frac  = 0.5f;
         bool    if_idle   = true;
         std::vector<int32_t> list;
+        std::string action = "warm"; // warm, control (prefetch k and/or stats)
+        int32_t prefetch_k = -1;
+        bool    reset = false;
+        bool    clear = false;
     };
     moe_warm_params moe_warm;
 

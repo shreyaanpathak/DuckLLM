@@ -1241,7 +1241,9 @@ struct llm_graph_context {
 
     // the slots of the selected experts in the MoE cache, nullptr if the experts of the layer are not read from the cache
     // with cpu_part, also the misses computed from the host experts, if the cache leaves any to the CPU
+    // DuckLLM: cur is the MoE input, for the next-layer prediction (see llama_moe_cache::prefetch_k)
     llm_graph_moe_cache_slots build_moe_cache_slots(
+             ggml_tensor * cur,
              ggml_tensor * selected_experts,
              ggml_tensor * up_exps,
              ggml_tensor * gate_exps,

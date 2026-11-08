@@ -1145,6 +1145,13 @@ extern "C" {
     LLAMA_API int64_t llama_moe_cache_warm(struct llama_context * ctx, int32_t source, size_t max_bytes, float max_frac,
                                            const int32_t * list, size_t n_list);
 
+    // DuckLLM: set the next-layer prefetch width (if prefetch_k >= 0; up to LLAMA_MOE_PREFETCH at load) and/or read
+    // the cache stats into stats[9] (if not NULL): hits, misses, misses on the CPU, uploaded bytes (small batches),
+    // prefetched experts, prefetched experts used, prefetched bytes, warmed experts, warmed bytes
+    // clear: forget all cached experts first (cold cache, as after loading)
+    // returns false if the context has no MoE cache
+    LLAMA_API bool llama_moe_cache_control(struct llama_context * ctx, int32_t prefetch_k, uint64_t * stats, bool reset, bool clear);
+
     // Token logits obtained from the last call to llama_decode()
     // The logits for which llama_batch.logits[i] != 0 are stored contiguously
     // in the order they have appeared in the batch.

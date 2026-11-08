@@ -275,6 +275,7 @@ public:
 
     // DuckLLM: see llama_moe_cache_warm
     int64_t moe_cache_warm(int32_t source, size_t max_bytes, float max_frac, const int32_t * list, size_t n_list);
+    bool    moe_cache_control(int32_t prefetch_k, uint64_t stats[9], bool reset, bool clear);
 
 private:
     llm_graph_result * get_gf_res_prev();
