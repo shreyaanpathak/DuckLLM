@@ -2,6 +2,7 @@
 // (ffn_inp-L), after the layer (l_out-L) and the router logits (ffn_moe_logits-L), for offline expert-predictor
 // analysis (pre-gating). Output file: DUCKLLM_DUMP env var.
 // format "DKD1": then records of i32 token, i32 layer, i32 kind (0 ffn_inp, 1 l_out, 2 logits), i32 n, f32 data[n]
+// kind 3: in-graph next-layer prediction (I32 ids, stored as raw int32 in the f32 slots; needs LLAMA_MOE_PREFETCH)
 // token -1: prompt router logits, n = n_prompt_tokens*n_expert (per ubatch)
 #include "arg.h"
 #include "common.h"
@@ -22,8 +23,8 @@ struct dump_state {
 };
 
 static int kind_of(const char * name, int * il) {
-    static const char * kinds[] = { "ffn_inp-", "l_out-", "ffn_moe_logits-" };
-    for (int k = 0; k < 3; ++k) {
+    static const char * kinds[] = { "ffn_inp-", "l_out-", "ffn_moe_logits-", "ffn_moe_pred-" };
+    for (int k = 0; k < 4; ++k) {
         const size_t n = strlen(kinds[k]);
         if (strncmp(name, kinds[k], n) == 0) {
             *il = atoi(name + n);
@@ -38,7 +39,8 @@ static bool dump_cb(ggml_tensor * t, bool ask, void * user_data) {
     int il = 0;
     const int kind = kind_of(t->name, &il);
     // decode: all kinds; prompt (token -1): router logits of all prompt tokens only
-    const bool want = kind >= 0 && t->type == GGML_TYPE_F32 && (st->token >= 0 ? t->ne[1] == 1 : kind == 2);
+    const bool want = kind >= 0 && (t->type == GGML_TYPE_F32 || (kind == 3 && t->type == GGML_TYPE_I32)) &&
+        (st->token >= 0 ? t->ne[1] == 1 : kind == 2);
     if (!want) {
         return ask ? false : true;
     }

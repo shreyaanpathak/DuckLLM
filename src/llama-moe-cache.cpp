@@ -701,6 +701,7 @@ struct llama_moe_cache::impl {
     std::vector<int32_t> protect_keys;
     std::vector<moe_cache_lru::fill> pf_fills;
     stats stats_pf;
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> pred_of; // lookup ids -> prediction, see set_pred
     bool decoded_since_batch = true;
     stats stats_warm;
 
@@ -1166,6 +1167,13 @@ struct llama_moe_cache::impl {
             return 0;
         }
 
+        // DuckLLM: a prefetch in flight may be writing the slots read below
+        device & dev = devices[g.id];
+        if (dev.pf_pending) {
+            ggml_backend_event_wait(backend, dev.pf_event);
+            dev.pf_pending = false;
+        }
+
         // large batches only read the cache, so the experts used in generation stay in it
         const int32_t * slots = g.lru.slot_map[b.il];
         if (slots == nullptr || slots[e] >= g.n_slots) {
@@ -1205,15 +1213,10 @@ struct llama_moe_cache::impl {
         // the get_rows that looks up the slots of the selected experts
         const int n_nodes = ggml_graph_n_nodes(graph);
         const ggml_tensor * lookup = nullptr;
-        const ggml_tensor * pred   = nullptr; // DuckLLM: next-layer prediction, see build_moe_cache_slots
-        for (int i = 0; i < n_nodes; ++i) {
+        for (int i = 0; i < n_nodes && lookup == nullptr; ++i) {
             const ggml_tensor * node = ggml_graph_node(graph, i);
             if (node->op == GGML_OP_GET_ROWS && node->src[0] == dst) {
-                if (strncmp(node->name, "ffn_moe_pred_slots", 18) == 0) {
-                    pred = node->src[1];
-                } else if (lookup == nullptr) {
-                    lookup = node;
-                }
+                lookup = node;
             }
         }
         GGML_ASSERT(lookup != nullptr);
@@ -1229,6 +1232,16 @@ struct llama_moe_cache::impl {
         }
         GGML_ASSERT(ggml_is_contiguous(sel));
         GGML_ASSERT(sel->op == GGML_OP_RESHAPE); // of the [n_expert_used, n_tokens] ids, see build_moe_cache_slots
+
+        // DuckLLM: the next-layer prediction, computed in the same earlier split as the selected experts
+        const ggml_tensor * pred = nullptr;
+        if (pf_max > 0) {
+            const auto it_pred = pred_of.find(sel);
+            pred = it_pred != pred_of.end() ? it_pred->second : nullptr;
+            if (pred != nullptr && pred->buffer == nullptr) {
+                pred = nullptr;
+            }
+        }
 
         const int32_t n_used = (int32_t) sel->src[0]->ne[0];
         decoded_since_batch = true;
@@ -1376,7 +1389,8 @@ struct llama_moe_cache::impl {
                 g2.lru.protect.push_back(g.lru.make_key(il, e));
             }
         }
-        g2.lru.prefetch(il2, pred_ids.data(), pred_ids.size(), pf_fills);
+        // the prediction is [pf_max, 1], best first: the runtime width takes the first pf_k
+        g2.lru.prefetch(il2, pred_ids.data(), std::min<size_t>(pred_ids.size(), (size_t) pf_k), pf_fills);
         g2.lru.protect.clear();
         if (pf_fills.empty()) {
             return;
@@ -1589,6 +1603,18 @@ bool llama_moe_cache::copy(ggml_backend_t backend, const ggml_tensor * src, ggml
 
 int64_t llama_moe_cache::copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
     return pimpl->copy_experts(backend, w, dst, e, last);
+}
+
+void llama_moe_cache::set_pred(const ggml_tensor * sel, ggml_tensor * pred) const {
+    auto & m = pimpl->pred_of;
+    if (m.size() > 65536) {
+        m.clear();
+    }
+    if (pred != nullptr) {
+        m[sel] = pred;
+    } else {
+        m.erase(sel);
+    }
 }
 
 int32_t llama_moe_cache::prefetch_k() const {

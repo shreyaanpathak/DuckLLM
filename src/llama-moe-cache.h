@@ -46,6 +46,9 @@ public:
     // DuckLLM: experts of the next layer predicted per token and prefetched asynchronously, 0 = off (LLAMA_MOE_PREFETCH=k)
     int32_t prefetch_k() const;
 
+    // DuckLLM: at graph build, the next-layer prediction computed with the lookup whose ids are sel (nullptr: none)
+    void set_pred(const ggml_tensor * sel, ggml_tensor * pred) const;
+
     // DuckLLM: runtime prefetch width, 0 <= k <= prefetch_k() (the prediction stays in the graph)
     void set_prefetch(int32_t k);
 
