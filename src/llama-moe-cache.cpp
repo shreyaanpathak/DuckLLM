@@ -18,6 +18,10 @@
 #include <list>
 #include <sstream>
 #include <thread>
+#include <condition_variable>
+#include <deque>
+#include <mutex>
+#include <chrono>
 #include <unordered_map>
 #include <vector>
 
@@ -434,7 +438,7 @@ struct llama_moe_cache::impl {
         static int64_t key(int32_t il, int32_t e) { return ((int64_t) il << 32) | (uint32_t) e; }
 
         // where the mapped experts live in the model files: from /proc/self/maps, address -> (fd, file offset)
-        struct mapping { uintptr_t start, end; uint64_t offset; int fd; };
+        struct mapping { uintptr_t start, end; uint64_t offset; int fd; int dfd; };
         std::vector<mapping> maps;
         int n_threads = 8;
         std::vector<std::vector<uint8_t>> bufs;
@@ -444,6 +448,7 @@ struct llama_moe_cache::impl {
             std::ifstream f("/proc/self/maps");
             std::string line;
             std::unordered_map<std::string, int> fds;
+            std::unordered_map<std::string, int> dfds;
             while (std::getline(f, line)) {
                 std::istringstream ss(line);
                 std::string range, perms, off, dev, inode, path;
@@ -458,8 +463,12 @@ struct llama_moe_cache::impl {
                 m.offset = std::stoull(off, nullptr, 16);
                 if (fds.find(path) == fds.end()) {
                     fds[path] = open(path.c_str(), O_RDONLY);
+                    // -1 if the filesystem has no direct I/O, or LLAMA_EXPERT_DIRECT=0 turns it off
+                    const char * dio = getenv("LLAMA_EXPERT_DIRECT");
+                    dfds[path] = (dio != nullptr && atoi(dio) == 0) ? -1 : open(path.c_str(), O_RDONLY | O_DIRECT);
                 }
-                m.fd = fds[path];
+                m.fd  = fds[path];
+                m.dfd = dfds[path];
                 if (m.fd >= 0) {
                     maps.push_back(m);
                 }
@@ -476,6 +485,14 @@ struct llama_moe_cache::impl {
                 }
             }
             return { -1, 0 };
+        }
+        int direct_fd(int fd) const {
+            for (const mapping & m : maps) {
+                if (m.fd == fd) {
+                    return m.dfd;
+                }
+            }
+            return -1;
         }
 
         // read file ranges straight into destination memory, n_threads in parallel; then drop them from the OS file
@@ -624,6 +641,208 @@ struct llama_moe_cache::impl {
     };
     ram_tier ram;
 
+    // DuckLLM: persistent I/O workers. Reads go straight from the SSD (O_DIRECT, through an aligned bounce buffer,
+    // since expert offsets in the file are not block-aligned) into pool slots: no OS file-cache copy to evict.
+    // Demand reads are waited for; next-layer prefetches run in the background while the current layer computes.
+    struct io_pool {
+        struct piece { int fd; int dfd; uint64_t off; size_t len; uint8_t * dst; };
+        std::vector<std::thread> threads;
+        std::mutex m;
+        std::condition_variable cv, done_cv;
+        std::deque<piece> q;
+        size_t outstanding = 0;
+        bool stop = false;
+        size_t align = 4096;
+        uint64_t bytes = 0, direct_bytes = 0;
+
+        void start(int n) {
+            for (int i = 0; i < n; ++i) {
+                threads.emplace_back([this] { run(); });
+            }
+        }
+        ~io_pool() {
+            { std::lock_guard<std::mutex> lk(m); stop = true; }
+            cv.notify_all();
+            for (auto & t : threads) {
+                t.join();
+            }
+        }
+        void submit(const std::vector<piece> & ps) {
+            if (ps.empty()) {
+                return;
+            }
+            {
+                std::lock_guard<std::mutex> lk(m);
+                for (const piece & p : ps) {
+                    for (size_t done = 0; done < p.len; done += (4u << 20)) {
+                        q.push_back({ p.fd, p.dfd, p.off + done, std::min<size_t>(4u << 20, p.len - done), p.dst + done });
+                        outstanding++;
+                    }
+                }
+            }
+            cv.notify_all();
+        }
+        void wait_all() {
+            std::unique_lock<std::mutex> lk(m);
+            done_cv.wait(lk, [&] { return outstanding == 0; });
+        }
+        void run() {
+#if defined(__linux__)
+            const size_t cap = (4u << 20) + 2*align;
+            uint8_t * bounce = nullptr;
+            if (posix_memalign((void **) &bounce, align, cap) != 0) {
+                bounce = nullptr;
+            }
+            for (;;) {
+                piece p;
+                {
+                    std::unique_lock<std::mutex> lk(m);
+                    cv.wait(lk, [&] { return stop || !q.empty(); });
+                    if (stop && q.empty()) {
+                        break;
+                    }
+                    p = q.front();
+                    q.pop_front();
+                }
+                bool ok = false;
+                if (p.dfd >= 0 && bounce != nullptr) {
+                    const uint64_t a = p.off & ~(uint64_t) (align - 1);
+                    const uint64_t b = (p.off + p.len + align - 1) & ~(uint64_t) (align - 1);
+                    size_t got = 0;
+                    while (got < b - a) {
+                        const ssize_t r = pread(p.dfd, bounce + got, (size_t) (b - a - got), (off_t) (a + got));
+                        if (r <= 0) {
+                            break;
+                        }
+                        got += (size_t) r;
+                    }
+                    if (got >= (p.off - a) + p.len) {
+                        memcpy(p.dst, bounce + (p.off - a), p.len);
+                        ok = true;
+                    }
+                }
+                if (!ok) {   // buffered fallback, then drop the OS copy
+                    size_t got = 0;
+                    while (got < p.len) {
+                        const ssize_t r = pread(p.fd, p.dst + got, p.len - got, (off_t) (p.off + got));
+                        if (r <= 0) {
+                            break;
+                        }
+                        got += (size_t) r;
+                    }
+                    posix_fadvise(p.fd, (off_t) p.off, (off_t) p.len, POSIX_FADV_DONTNEED);
+                }
+                {
+                    std::lock_guard<std::mutex> lk(m);
+                    bytes += p.len;
+                    if (ok) {
+                        direct_bytes += p.len;
+                    }
+                    if (--outstanding == 0) {
+                        done_cv.notify_all();
+                    }
+                }
+            }
+            free(bounce);
+#endif
+        }
+    };
+    io_pool io;
+    size_t pf_pool_loads = 0, pf_pool_used = 0;
+
+    // DuckLLM rate-targeted controller (LLAMA_TARGET_TPS, or LLAMA_TARGET_TPS_FILE re-read while running):
+    // keep generation at the target speed with as few pool slots (as little locked RAM) as possible.
+    //  - an online stack-distance histogram (Mattson) gives the miss rate of every pool size at once
+    //  - time per token = base + misses(N) * time per miss, calibrated from what is measured
+    //  - the smallest N predicted to reach the target (plus a margin) is applied in bounded steps; free memory
+    //    pressure from other programs shrinks the pool regardless
+    struct rate_ctrl {
+        double target = 0.0;
+        std::string target_file;
+        double margin = 0.10;
+        int32_t first_layer = -1;
+        int32_t n_max = 0, n_min = 0, n_cur = 0;   // total slots across pools
+        int32_t every = 8;                          // decode tokens per controller step
+        std::chrono::steady_clock::time_point t_last;
+        bool have_last = false;
+        double ewma_dt = 0.0;
+        int64_t tokens = 0, tokens_window = 0;
+        size_t misses_at_window = 0;
+        double window_time = 0.0;
+        double sec_per_miss = 0.0;                  // calibrated: one expert read
+        size_t reserve_bytes = (size_t) 1 << 30;    // keep this much RAM available to other programs
+        // stack distances
+        std::vector<int64_t> bit;                   // Fenwick tree over access times
+        std::unordered_map<int64_t, int64_t> last;  // key -> time of its last access
+        int64_t now = 0;
+        std::vector<uint64_t> hist;                 // distance buckets of 8 experts
+        uint64_t cold = 0, accesses = 0;
+        int64_t hist_tokens = 0;
+
+        void bit_add(int64_t i, int64_t v) { for (++i; i < (int64_t) bit.size(); i += i & -i) bit[i] += v; }
+        int64_t bit_sum(int64_t i) const { int64_t r = 0; for (++i; i > 0; i -= i & -i) r += bit[i]; return r; }
+
+        void compact() {
+            std::vector<std::pair<int64_t, int64_t>> order(last.begin(), last.end());
+            std::sort(order.begin(), order.end(), [](auto & a, auto & b) { return a.second < b.second; });
+            std::fill(bit.begin(), bit.end(), 0);
+            now = 0;
+            for (auto & [k, t] : order) {
+                last[k] = now;
+                bit_add(now, 1);
+                now++;
+            }
+        }
+        void access(int64_t k) {
+            if (bit.empty()) {
+                bit.assign((1 << 22) + 1, 0);
+            }
+            if (now + 1 >= (int64_t) bit.size() - 1) {
+                compact();
+            }
+            accesses++;
+            auto it = last.find(k);
+            if (it == last.end()) {
+                cold++;
+            } else {
+                const int64_t d = bit_sum(now - 1) - bit_sum(it->second);   // distinct keys used since
+                const size_t b = (size_t) (d / 8);
+                if (hist.size() <= b) {
+                    hist.resize(b + 1, 0);
+                }
+                hist[b]++;
+                bit_add(it->second, -1);
+            }
+            last[k] = now;
+            bit_add(now, 1);
+            now++;
+        }
+        // misses per token with n slots (all keys share one LRU order)
+        double misses_per_token(int32_t n) const {
+            if (hist_tokens <= 0) {
+                return 0.0;
+            }
+            uint64_t m = cold;
+            for (size_t b = 0; b < hist.size(); ++b) {
+                if ((int64_t) b*8 >= n) {
+                    m += hist[b];
+                }
+            }
+            return (double) m / hist_tokens;
+        }
+    };
+    rate_ctrl ctrl;
+
+    // DuckLLM profile (LLAMA_DUCKLLM_PROFILE=1): where a decode token's time goes
+    struct profile_t {
+        bool on = false;
+        double wait_prefetch = 0, demand = 0, bookkeeping = 0, token_wall = 0;
+        int64_t tokens = 0, demand_experts = 0;
+        std::chrono::steady_clock::time_point t_tok;
+        bool have_tok = false;
+    } prof;
+    std::unordered_map<int64_t, bool> pf_pending_keys;   // prefetched into the pool, not yet used by its layer
+
     // DuckLLM locked RAM pool (LLAMA_EXPERT_POOL_MIB): the experts the CPU computes are read straight from the model
     // file into slots of pinned, locked memory and computed from there. Unlike the OS file cache, nothing but this
     // LRU decides what stays, so a hit is always in RAM and a miss is always one large parallel read.
@@ -638,6 +857,15 @@ struct llama_moe_cache::impl {
         std::vector<int64_t> owner;             // slot -> key (il << 32 | expert), -1 if free
         std::unordered_map<int64_t, int32_t> where;
         size_t hits = 0, misses = 0;
+        int32_t active = 0;                     // slots [0, active) hold memory; the rest is given back to the OS
+        std::vector<bool> in_lru;
+
+        // locked memory of slot sl in every bank
+        template <typename F> void each_range(int32_t sl, F && f) const {
+            for (const ggml_tensor * b : banks) {
+                f((uint8_t *) b->data + (size_t) sl*b->nb[2], (size_t) b->nb[2]);
+            }
+        }
     };
     std::vector<host_pool> pools;                                          // per group
     std::unordered_map<const ggml_tensor *, ggml_tensor *> host_bindings; // host experts -> pool bank
@@ -982,7 +1210,34 @@ struct llama_moe_cache::impl {
                 LLAMA_LOG_INFO("%s: DuckLLM locked expert pool: %d slots of %.2f MiB = %.0f MiB for %zu layers, %d read threads\n", __func__,
                     hp.n_slots, hp.slot_bytes/1024.0/1024.0, hp.n_slots*(double) hp.slot_bytes/1024.0/1024.0, g.layers.size(), ram.n_threads);
             }
+            io.start(ram.n_threads);
             pool_on = true;
+            for (host_pool & hp : pools) {
+                hp.active = hp.n_slots;
+                hp.in_lru.assign(hp.n_slots, true);
+                ctrl.n_max += hp.n_slots;
+                ctrl.n_min += 2*n_expert_used;
+            }
+            ctrl.n_cur = ctrl.n_max;
+            for (size_t il = 0; il < layers.size(); ++il) {
+                if (layers[il].ig >= 0 && !layers[il].experts.empty()) {
+                    ctrl.first_layer = (int32_t) il;
+                    break;
+                }
+            }
+            if (const char * t = getenv("LLAMA_TARGET_TPS"); t != nullptr) {
+                ctrl.target = atof(t);
+            }
+            if (const char * f = getenv("LLAMA_TARGET_TPS_FILE"); f != nullptr) {
+                ctrl.target_file = f;
+            }
+            if (const char * r = getenv("LLAMA_RESERVE_MIB"); r != nullptr) {
+                ctrl.reserve_bytes = (size_t) atoll(r) << 20;
+            }
+            calibrate();
+            if (const char * pr = getenv("LLAMA_DUCKLLM_PROFILE"); pr != nullptr && atoi(pr) > 0) {
+                prof.on = true;
+            }
         }
 
         // DuckLLM RAM tier: experts are read whole on demand and kept in LRU order within LLAMA_EXPERT_RAM_MIB
@@ -1287,16 +1542,49 @@ struct llama_moe_cache::impl {
             }
             l.cpu_experts.clear();
             if (pool_on) {
+                const auto p0 = std::chrono::steady_clock::now();
+                io.wait_all();   // the prefetches of this layer, started while the previous layer computed
+                const auto p1 = std::chrono::steady_clock::now();
+                if (il == ctrl.first_layer && sel->src[0]->ne[1] == 1) {
+                    ctrl_tick();
+                    if (prof.on) {
+                        if (prof.have_tok) {
+                            const double dt = std::chrono::duration<double>(p0 - prof.t_tok).count();
+                            if (dt < 30.0) {
+                                prof.token_wall += dt;
+                                prof.tokens++;
+                            }
+                        }
+                        prof.t_tok = p0;
+                        prof.have_tok = true;
+                        if (prof.tokens > 0 && prof.tokens % 32 == 0) {
+                            const double n = (double) prof.tokens;
+                            LLAMA_LOG_INFO("DuckLLM profile per token: %.3f s total = %.3f waiting for prefetch + %.3f demand reads (%.1f experts) + %.3f pool bookkeeping + %.3f compute/other\n",
+                                prof.token_wall/n, prof.wait_prefetch/n, prof.demand/n, prof.demand_experts/n, prof.bookkeeping/n,
+                                (prof.token_wall - prof.wait_prefetch - prof.demand - prof.bookkeeping)/n);
+                        }
+                    }
+                }
+                if (prof.on && sel->src[0]->ne[1] == 1) {
+                    prof.wait_prefetch += std::chrono::duration<double>(p1 - p0).count();
+                }
                 host_pool & hp = pools[l.ig];
-                std::vector<ram_tier::copy_job> jobs;
+                std::vector<io_pool::piece> jobs;
                 std::vector<int32_t> taken;   // slots of this layer, not to be reused for this layer
                 for (const auto & f : cpu) {
                     const int64_t k = ram_tier::key(il, f.expert);
+                    if (ctrl.target > 0.0 || !ctrl.target_file.empty()) {
+                        ctrl.access(k);
+                    }
                     int32_t sl;
                     auto it = hp.where.find(k);
                     if (it != hp.where.end()) {
                         sl = it->second;
                         hp.hits++;
+                        if (auto pk = pf_pending_keys.find(k); pk != pf_pending_keys.end()) {
+                            pf_pool_used++;
+                            pf_pending_keys.erase(pk);
+                        }
                     } else {
                         // the least recently used slot that this layer is not using
                         auto victim = std::prev(hp.lru.end());
@@ -1317,7 +1605,7 @@ struct llama_moe_cache::impl {
                             auto [fd, off] = ram.locate((uintptr_t) w->data + (uintptr_t) f.expert*eb, eb);
                             uint8_t * dst = (uint8_t *) hp.banks[ip]->data + (size_t) sl*eb;
                             if (fd >= 0) {
-                                jobs.push_back({ fd, off, eb, dst });
+                                jobs.push_back({ fd, ram.direct_fd(fd), off, eb, dst });
                             } else {
                                 memcpy(dst, (const uint8_t *) w->data + (size_t) f.expert*eb, eb);
                             }
@@ -1328,7 +1616,18 @@ struct llama_moe_cache::impl {
                     cpu_map[f.expert] = sl;
                     l.cpu_experts.push_back(f.expert);
                 }
-                ram.read_into(jobs);
+                const auto p2 = std::chrono::steady_clock::now();
+                io.submit(jobs);
+                io.wait_all();
+                const auto p3 = std::chrono::steady_clock::now();
+                if (pred != nullptr && pf_k > 0) {
+                    pool_prefetch_next(il, taken);
+                }
+                if (prof.on && sel->src[0]->ne[1] == 1) {
+                    prof.demand += std::chrono::duration<double>(p3 - p2).count();
+                    prof.demand_experts += (int64_t) (jobs.size() / std::max<size_t>(l.experts.size(), 1));
+                    prof.bookkeeping += std::chrono::duration<double>((p2 - p1) + (std::chrono::steady_clock::now() - p3)).count();
+                }
             } else {
                 for (const auto & f : cpu) {
                     cpu_map[f.expert] = f.expert;
@@ -1363,11 +1662,232 @@ struct llama_moe_cache::impl {
         // the next copy synchronizes the backend before it changes the slot map again
         ggml_backend_tensor_set_async(backend, dst, l.slot_map->data, 0, ggml_nbytes(l.slot_map));
 
-        if (pred != nullptr && pf_k > 0) {
+        if (pred != nullptr && pf_k > 0 && !pool_on) {
             prefetch_next(il, g);
         }
 
         return true;
+    }
+
+    static size_t mem_available() {
+#if defined(__linux__)
+        FILE * f = fopen("/proc/meminfo", "r");
+        if (f == nullptr) {
+            return 0;
+        }
+        char name[64];
+        unsigned long long v;
+        char unit[16];
+        size_t res = 0;
+        while (fscanf(f, "%63s %llu %15s", name, &v, unit) == 3) {
+            if (strcmp(name, "MemAvailable:") == 0) {
+                res = (size_t) v * 1024;
+                break;
+            }
+        }
+        fclose(f);
+        return res;
+#else
+        return 0;
+#endif
+    }
+
+    // DuckLLM: time one SSD read of an expert (into free pool slots), for the controller's prediction
+    void calibrate() {
+        if (pools.empty() || layers.empty() || ctrl.first_layer < 0) {
+            return;
+        }
+        const layer & l = layers[ctrl.first_layer];
+        host_pool & hp = pools[l.ig];
+        const int32_t n = std::min<int32_t>(64, hp.n_slots);
+        std::vector<io_pool::piece> jobs;
+        size_t bytes = 0;
+        for (int32_t i = 0; i < n; ++i) {
+            const int32_t e = (i * 37) % (int32_t) l.experts[0]->ne[2];
+            for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                const ggml_tensor * w = l.experts[ip];
+                const size_t eb = w->nb[2];
+                auto [fd, off] = ram.locate((uintptr_t) w->data + (uintptr_t) e*eb, eb);
+                if (fd >= 0) {
+                    jobs.push_back({ fd, ram.direct_fd(fd), off, eb, (uint8_t *) hp.banks[ip]->data + (size_t) i*eb });
+                    bytes += eb;
+                }
+            }
+        }
+        const auto t0 = std::chrono::steady_clock::now();
+        io.submit(jobs);
+        io.wait_all();
+        const double secs = std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
+        ctrl.sec_per_miss = n > 0 ? secs / n : 0.0;
+        LLAMA_LOG_INFO("%s: DuckLLM calibration: %.2f GiB/s from the SSD, %.1f ms per expert read\n", __func__,
+            secs > 0 ? bytes/1073741824.0/secs : 0.0, 1000.0*ctrl.sec_per_miss);
+    }
+
+    // DuckLLM: give pool slots back to the OS, or take them back, so that n_total slots are active across pools
+    void resize_pools(int32_t n_total) {
+        n_total = std::clamp(n_total, ctrl.n_min, ctrl.n_max);
+#if defined(__linux__)
+        const size_t pg = (size_t) sysconf(_SC_PAGESIZE);
+#endif
+        for (host_pool & hp : pools) {
+            const int32_t want = std::max<int32_t>(2*n_expert_used,
+                (int32_t) ((int64_t) n_total * hp.n_slots / std::max(ctrl.n_max, 1)));
+            for (int32_t sl = hp.active - 1; sl >= want; --sl) {         // shrink: drop the highest slots
+                if (hp.owner[sl] >= 0) {
+                    hp.where.erase(hp.owner[sl]);
+                    pf_pending_keys.erase(hp.owner[sl]);
+                    hp.owner[sl] = -1;
+                }
+                if (hp.in_lru[sl]) {
+                    hp.lru.erase(hp.pos[sl]);
+                    hp.in_lru[sl] = false;
+                }
+#if defined(__linux__)
+                hp.each_range(sl, [&](uint8_t * p, size_t n) {
+                    const uintptr_t a = ((uintptr_t) p + pg - 1) & ~(uintptr_t) (pg - 1);
+                    const uintptr_t b = ((uintptr_t) p + n) & ~(uintptr_t) (pg - 1);
+                    if (b > a) {
+                        munlock((void *) a, b - a);
+                        madvise((void *) a, b - a, MADV_DONTNEED);
+                    }
+                });
+#endif
+            }
+            for (int32_t sl = hp.active; sl < want; ++sl) {               // grow: lock and reuse
+#if defined(__linux__)
+                hp.each_range(sl, [&](uint8_t * p, size_t n) { mlock(p, n); });
+#endif
+                if (!hp.in_lru[sl]) {
+                    hp.lru.push_back(sl);
+                    hp.pos[sl] = std::prev(hp.lru.end());
+                    hp.in_lru[sl] = true;
+                }
+            }
+            hp.active = want;
+        }
+        int32_t total = 0;
+        for (const host_pool & hp : pools) {
+            total += hp.active;
+        }
+        ctrl.n_cur = total;
+    }
+
+    // DuckLLM: one decode token has started (first pooled layer); every few tokens, steer the pool size
+    void ctrl_tick() {
+        const auto t = std::chrono::steady_clock::now();
+        if (ctrl.have_last) {
+            const double dt = std::chrono::duration<double>(t - ctrl.t_last).count();
+            if (dt < 30.0) {   // not across idle gaps between requests
+                ctrl.ewma_dt = ctrl.ewma_dt == 0.0 ? dt : 0.8*ctrl.ewma_dt + 0.2*dt;
+                ctrl.window_time += dt;
+                ctrl.tokens_window++;
+            }
+        }
+        ctrl.t_last = t;
+        ctrl.have_last = true;
+        ctrl.tokens++;
+        ctrl.hist_tokens++;
+        if (!ctrl.target_file.empty() && ctrl.tokens % ctrl.every == 0) {
+            if (FILE * f = fopen(ctrl.target_file.c_str(), "r")) {
+                double v;
+                if (fscanf(f, "%lf", &v) == 1) {
+                    ctrl.target = v;
+                }
+                fclose(f);
+            }
+        }
+        if (ctrl.target <= 0.0 || ctrl.tokens_window < ctrl.every) {
+            return;
+        }
+        size_t misses = 0;
+        for (const host_pool & hp : pools) {
+            misses += hp.misses;
+        }
+        const double t_cur = ctrl.window_time / ctrl.tokens_window;
+        const double m_cur = (double) (misses - ctrl.misses_at_window) / ctrl.tokens_window;
+        ctrl.misses_at_window = misses;
+        ctrl.window_time = 0.0;
+        ctrl.tokens_window = 0;
+        const double base = std::max(0.02, t_cur - m_cur*ctrl.sec_per_miss);
+        const double t_goal = 1.0 / (ctrl.target * (1.0 + ctrl.margin));
+        // smallest pool predicted to meet the goal
+        int32_t n_new = ctrl.n_max;
+        for (int32_t n = ctrl.n_min; n <= ctrl.n_max; n += 8) {
+            if (base + ctrl.misses_per_token(n)*ctrl.sec_per_miss <= t_goal) {
+                n_new = n;
+                break;
+            }
+        }
+        // other programs need memory: give some back regardless
+        const size_t avail = mem_available();
+        if (avail > 0 && avail < ctrl.reserve_bytes) {
+            n_new = std::min(n_new, ctrl.n_cur - ctrl.n_max/10);
+        }
+        // bounded steps with hysteresis
+        const int32_t step = std::max(8, ctrl.n_max/4);
+        n_new = std::clamp(n_new, ctrl.n_cur - step, ctrl.n_cur + step);
+        if (std::abs(n_new - ctrl.n_cur) >= std::max(8, ctrl.n_max/20)) {
+            const int32_t before = ctrl.n_cur;
+            resize_pools(n_new);
+            LLAMA_LOG_INFO("DuckLLM controller: %.2f tok/s (target %.2f), %.1f misses/token, pool %d -> %d slots (%.1f GiB), predicted %.2f tok/s\n",
+                1.0/t_cur, ctrl.target, m_cur, before, ctrl.n_cur, ctrl.n_cur*pools[0].slot_bytes/1073741824.0,
+                1.0/(base + ctrl.misses_per_token(ctrl.n_cur)*ctrl.sec_per_miss));
+        } else {
+            LLAMA_LOG_INFO("DuckLLM controller: %.2f tok/s (target %.2f), %.1f misses/token, pool %d slots (%.1f GiB), holding\n",
+                1.0/t_cur, ctrl.target, m_cur, ctrl.n_cur, ctrl.n_cur*pools[0].slot_bytes/1073741824.0);
+        }
+    }
+
+    // DuckLLM: read the predicted experts of the next layer into the locked pool in the background, while this layer
+    // computes. Slots this layer uses are protected; the next layer's lookup waits for the reads to land.
+    void pool_prefetch_next(int32_t il, const std::vector<int32_t> & taken) {
+        const int32_t il2 = il + 1;
+        if (il2 >= (int32_t) layers.size() || layers[il2].ig < 0 || layers[il2].experts.empty()) {
+            return;
+        }
+        const layer & l2 = layers[il2];
+        host_pool & hp2 = pools[l2.ig];
+        const bool same = layers[il].ig == l2.ig;
+        std::vector<int32_t> used = same ? taken : std::vector<int32_t>();
+        std::vector<io_pool::piece> jobs;
+        const size_t n = std::min<size_t>(pred_ids.size(), (size_t) pf_k);
+        for (size_t i = 0; i < n; ++i) {
+            const int32_t e = pred_ids[i];
+            const int64_t k = ram_tier::key(il2, e);
+            if (hp2.where.count(k)) {
+                continue;
+            }
+            auto victim = std::prev(hp2.lru.end());
+            while (std::find(used.begin(), used.end(), *victim) != used.end()) {
+                if (victim == hp2.lru.begin()) {
+                    return;
+                }
+                victim = std::prev(victim);
+            }
+            const int32_t sl = *victim;
+            if (hp2.owner[sl] >= 0) {
+                hp2.where.erase(hp2.owner[sl]);
+                pf_pending_keys.erase(hp2.owner[sl]);
+            }
+            hp2.owner[sl] = k;
+            hp2.where[k] = sl;
+            hp2.lru.splice(hp2.lru.begin(), hp2.lru, hp2.pos[sl]);
+            used.push_back(sl);
+            pf_pending_keys[k] = true;
+            pf_pool_loads++;
+            for (size_t ip = 0; ip < l2.experts.size(); ++ip) {
+                const ggml_tensor * w = l2.experts[ip];
+                const size_t eb = w->nb[2];
+                auto [fd, off] = ram.locate((uintptr_t) w->data + (uintptr_t) e*eb, eb);
+                uint8_t * dst = (uint8_t *) hp2.banks[ip]->data + (size_t) sl*eb;
+                if (fd >= 0) {
+                    jobs.push_back({ fd, ram.direct_fd(fd), off, eb, dst });
+                } else {
+                    memcpy(dst, (const uint8_t *) w->data + (size_t) e*eb, eb);
+                }
+            }
+        }
+        io.submit(jobs);   // not waited for here
     }
 
     // DuckLLM: upload the predicted experts of the next cached layer on the prefetch stream, while this layer computes
@@ -1542,6 +2062,11 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_INFO("llama_moe_cache: %s: hits = %zu, misses = %zu (%zu on the CPU), hit rate = %.2f%%, uploaded = %.2f MiB\n",
                 name, st.hits, st.misses, st.cpu, 100.0*st.hits/n, st.bytes/1024.0/1024.0);
         };
+        if (pool_on) {
+            LLAMA_LOG_INFO("llama_moe_cache: DuckLLM pool I/O: %.1f GiB read, %.0f%% direct; prefetched %zu experts, %zu used (%.1f%%)\n",
+                io.bytes/1073741824.0, io.bytes ? 100.0*io.direct_bytes/io.bytes : 0.0, pf_pool_loads, pf_pool_used,
+                pf_pool_loads ? 100.0*pf_pool_used/pf_pool_loads : 0.0);
+        }
         for (const host_pool & hp : pools) {
             const size_t n = hp.hits + hp.misses;
             LLAMA_LOG_INFO("llama_moe_cache: DuckLLM locked pool: hits = %zu, misses = %zu, hit rate = %.2f%%, %d slots\n",
