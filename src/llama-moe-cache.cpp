@@ -12,8 +12,19 @@
 #include <cstdlib>
 #include <cstring>
 #include <stdexcept>
+#include <atomic>
+#include <fcntl.h>
+#include <fstream>
+#include <list>
+#include <sstream>
+#include <thread>
 #include <unordered_map>
 #include <vector>
+
+#if defined(__linux__)
+#include <sys/mman.h>
+#include <unistd.h>
+#endif
 
 namespace {
 
@@ -342,6 +353,232 @@ struct llama_moe_cache::impl {
         moe_cache_lru lru;
     };
 
+    // DuckLLM: an expert-aware RAM tier over the memory-mapped model file (LLAMA_EXPERT_RAM_MIB).
+    // Left to itself, the OS caches the mapped experts in 4 KiB pages with read-ahead: on a machine with much less
+    // RAM than the model it reads far more than the experts that are used and evicts pieces of experts that are
+    // needed again. Here each selected expert is read as a whole, exactly (MADV_WILLNEED, read-ahead off), whole
+    // experts are kept in least-recently-used order within a budget, and the coldest are dropped (MADV_PAGEOUT).
+    struct ram_tier {
+        size_t budget = 0;
+        size_t used   = 0;
+        size_t hits = 0, misses = 0, evictions = 0;
+        size_t page = 4096;
+        std::list<int64_t> lru;   // keys (il << 32 | expert), most recent first
+        std::unordered_map<int64_t, std::list<int64_t>::iterator> pos;
+        std::unordered_map<int32_t, std::vector<ggml_tensor *>> tensors; // layer -> its host expert tensors
+
+        static int64_t key(int32_t il, int32_t e) { return ((int64_t) il << 32) | (uint32_t) e; }
+
+        // where the mapped experts live in the model files: from /proc/self/maps, address -> (fd, file offset)
+        struct mapping { uintptr_t start, end; uint64_t offset; int fd; };
+        std::vector<mapping> maps;
+        int n_threads = 8;
+        std::vector<std::vector<uint8_t>> bufs;
+
+        void load_maps() {
+#if defined(__linux__)
+            std::ifstream f("/proc/self/maps");
+            std::string line;
+            std::unordered_map<std::string, int> fds;
+            while (std::getline(f, line)) {
+                std::istringstream ss(line);
+                std::string range, perms, off, dev, inode, path;
+                ss >> range >> perms >> off >> dev >> inode >> path;
+                if (path.size() < 5 || path.substr(path.size() - 5) != ".gguf") {
+                    continue;
+                }
+                const size_t dash = range.find('-');
+                mapping m;
+                m.start  = std::stoull(range.substr(0, dash), nullptr, 16);
+                m.end    = std::stoull(range.substr(dash + 1), nullptr, 16);
+                m.offset = std::stoull(off, nullptr, 16);
+                if (fds.find(path) == fds.end()) {
+                    fds[path] = open(path.c_str(), O_RDONLY);
+                }
+                m.fd = fds[path];
+                if (m.fd >= 0) {
+                    maps.push_back(m);
+                }
+            }
+            bufs.assign(n_threads, std::vector<uint8_t>(4u << 20));
+#endif
+        }
+
+        // where an address of the mapped model file is in the file: (fd, offset), fd < 0 if not found
+        std::pair<int, uint64_t> locate(uintptr_t addr, size_t len) const {
+            for (const mapping & m : maps) {
+                if (addr >= m.start && addr + len <= m.end) {
+                    return { m.fd, m.offset + (addr - m.start) };
+                }
+            }
+            return { -1, 0 };
+        }
+
+        // read file ranges straight into destination memory, n_threads in parallel; then drop them from the OS file
+        // cache, since the destination already holds them (the RAM pool)
+        struct copy_job { int fd; uint64_t off; size_t len; uint8_t * dst; };
+        void read_into(const std::vector<copy_job> & jobs) {
+#if defined(__linux__)
+            std::vector<copy_job> pieces;
+            for (const copy_job & j : jobs) {
+                for (size_t done = 0; done < j.len; done += (4u << 20)) {
+                    pieces.push_back({ j.fd, j.off + done, std::min<size_t>(4u << 20, j.len - done), j.dst + done });
+                }
+            }
+            if (pieces.empty()) {
+                return;
+            }
+            std::atomic<size_t> next{0};
+            auto work = [&]() {
+                for (size_t i; (i = next.fetch_add(1)) < pieces.size();) {
+                    const copy_job & c = pieces[i];
+                    size_t got = 0;
+                    while (got < c.len) {
+                        const ssize_t r = pread(c.fd, c.dst + got, c.len - got, (off_t) (c.off + got));
+                        if (r <= 0) {
+                            break;
+                        }
+                        got += (size_t) r;
+                    }
+                    posix_fadvise(c.fd, (off_t) c.off, (off_t) c.len, POSIX_FADV_DONTNEED);
+                }
+            };
+            const int nt = (int) std::min<size_t>(n_threads, pieces.size());
+            std::vector<std::thread> th;
+            for (int t = 1; t < nt; ++t) {
+                th.emplace_back(work);
+            }
+            work();
+            for (auto & x : th) {
+                x.join();
+            }
+#else
+            (void) jobs;
+#endif
+        }
+
+        // read whole experts into the page cache with large reads, n_threads in parallel, before the layer runs
+        void read_now(const std::vector<std::pair<uintptr_t, size_t>> & ranges) {
+#if defined(__linux__)
+            struct piece { int fd; uint64_t off; size_t len; };
+            std::vector<piece> pieces;
+            for (auto [addr, len] : ranges) {
+                for (const mapping & m : maps) {
+                    if (addr >= m.start && addr + len <= m.end) {
+                        const uint64_t off = m.offset + (addr - m.start);
+                        for (size_t done = 0; done < len; done += (4u << 20)) {
+                            pieces.push_back({ m.fd, off + done, std::min<size_t>(4u << 20, len - done) });
+                        }
+                        break;
+                    }
+                }
+            }
+            if (pieces.empty()) {
+                return;
+            }
+            std::atomic<size_t> next{0};
+            auto work = [&](int t) {
+                for (size_t i; (i = next.fetch_add(1)) < pieces.size();) {
+                    ssize_t r = pread(pieces[i].fd, bufs[t].data(), pieces[i].len, (off_t) pieces[i].off);
+                    (void) r;
+                }
+            };
+            const int nt = (int) std::min<size_t>(n_threads, pieces.size());
+            std::vector<std::thread> th;
+            for (int t = 1; t < nt; ++t) {
+                th.emplace_back(work, t);
+            }
+            work(0);
+            for (auto & x : th) {
+                x.join();
+            }
+#else
+            (void) ranges;
+#endif
+        }
+
+        size_t expert_bytes(int32_t il) const {
+            size_t n = 0;
+            for (const ggml_tensor * w : tensors.at(il)) { n += w->nb[2]; }
+            return n;
+        }
+
+        void advise(int32_t il, int32_t e, int advice, bool inward) const {
+#if defined(__linux__)
+            for (const ggml_tensor * w : tensors.at(il)) {
+                uintptr_t a = (uintptr_t) w->data + (uintptr_t) e*w->nb[2];
+                uintptr_t b = a + w->nb[2];
+                // to read: whole pages around the expert; to drop: only pages that hold nothing but this expert
+                uintptr_t lo = inward ? (a + page - 1) & ~(page - 1) : a & ~(page - 1);
+                uintptr_t hi = inward ? b & ~(page - 1) : (b + page - 1) & ~(page - 1);
+                if (hi > lo) {
+                    madvise((void *) lo, hi - lo, advice);
+                }
+            }
+#else
+            (void) il; (void) e; (void) advice; (void) inward;
+#endif
+        }
+
+        void touch(int32_t il, const int32_t * ids, size_t n_ids) {
+            if (budget == 0 || tensors.find(il) == tensors.end()) {
+                return;
+            }
+            std::vector<std::pair<uintptr_t, size_t>> to_read;
+            for (size_t i = 0; i < n_ids; ++i) {
+                const int64_t k = key(il, ids[i]);
+                auto it = pos.find(k);
+                if (it != pos.end()) {
+                    lru.splice(lru.begin(), lru, it->second);
+                    hits++;
+                    continue;
+                }
+                misses++;
+                for (const ggml_tensor * w : tensors.at(il)) {
+                    to_read.push_back({ (uintptr_t) w->data + (uintptr_t) ids[i]*w->nb[2], w->nb[2] });
+                }
+                lru.push_front(k);
+                pos[k] = lru.begin();
+                used += expert_bytes(il);
+            }
+            read_now(to_read);
+            while (used > budget && lru.size() > 1) {
+                const int64_t k = lru.back();
+                const int32_t kil = (int32_t) (k >> 32), ke = (int32_t) (k & 0xffffffff);
+                if (kil == il && std::find(ids, ids + n_ids, ke) != ids + n_ids) {
+                    break; // never drop an expert this layer is about to use
+                }
+#if defined(__linux__) && defined(MADV_PAGEOUT)
+                advise(kil, ke, MADV_PAGEOUT, true);
+#endif
+                used -= expert_bytes(kil);
+                pos.erase(k);
+                lru.pop_back();
+                evictions++;
+            }
+        }
+    };
+    ram_tier ram;
+
+    // DuckLLM locked RAM pool (LLAMA_EXPERT_POOL_MIB): the experts the CPU computes are read straight from the model
+    // file into slots of pinned, locked memory and computed from there. Unlike the OS file cache, nothing but this
+    // LRU decides what stays, so a hit is always in RAM and a miss is always one large parallel read.
+    struct host_pool {
+        int32_t n_slots = 0;
+        size_t  slot_bytes = 0;
+        std::vector<ggml_tensor *> banks;       // one per expert tensor of the group, [ne0, ne1, n_slots]
+        ggml_context_ptr ctx;
+        ggml_backend_buffer_ptr buf;
+        std::list<int32_t> lru;                 // slots, most recent first
+        std::vector<std::list<int32_t>::iterator> pos;
+        std::vector<int64_t> owner;             // slot -> key (il << 32 | expert), -1 if free
+        std::unordered_map<int64_t, int32_t> where;
+        size_t hits = 0, misses = 0;
+    };
+    std::vector<host_pool> pools;                                          // per group
+    std::unordered_map<const ggml_tensor *, ggml_tensor *> host_bindings; // host experts -> pool bank
+    bool pool_on = false;
+
     struct layer {
         int32_t ig = -1;                    // -1 if the layer is not cached
         ggml_tensor * slot_map = nullptr;   // I32 [1, n_expert] in host memory
@@ -610,6 +847,90 @@ struct llama_moe_cache::impl {
             }
         }
 
+        // DuckLLM locked RAM pool for the experts computed on the CPU
+        if (const char * mib = getenv("LLAMA_EXPERT_POOL_MIB"); mib != nullptr && atoll(mib) > 0 && !no_alloc && n_zero > 0) {
+            if (const char * nt = getenv("LLAMA_EXPERT_RAM_THREADS"); nt != nullptr && atoi(nt) > 0) {
+                ram.n_threads = atoi(nt);
+            }
+            ram.load_maps();
+            const size_t budget = (size_t) atoll(mib) * 1024 * 1024;
+            size_t total_host = 0;
+            for (const group & g : groups) {
+                total_host += g.host_bytes;
+            }
+            pools.resize(groups.size());
+            for (size_t ig = 0; ig < groups.size(); ++ig) {
+                const group & g = groups[ig];
+                host_pool & hp = pools[ig];
+                for (const ggml_tensor * t : g.ref) {
+                    hp.slot_bytes += t->nb[2];
+                }
+                const size_t share = (size_t) ((double) budget * g.host_bytes / std::max<size_t>(total_host, 1));
+                hp.n_slots = (int32_t) std::max<size_t>(share / hp.slot_bytes, (size_t) 2*n_expert_used);
+                ggml_init_params ip = { ggml_tensor_overhead()*(g.ref.size() + 1), nullptr, true };
+                hp.ctx.reset(ggml_init(ip));
+                for (const ggml_tensor * t : g.ref) {
+                    ggml_tensor * bank = ggml_new_tensor_3d(hp.ctx.get(), t->type, t->ne[0], t->ne[1], hp.n_slots);
+                    GGML_ASSERT(bank->nb[2] == t->nb[2]);
+                    ggml_format_name(bank, "duckllm_pool.%zu.%s", ig, t->name);
+                    hp.banks.push_back(bank);
+                }
+                hp.buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(hp.ctx.get(), ggml_backend_cpu_buffer_type()));
+                if (!hp.buf) {
+                    throw std::runtime_error("DuckLLM: could not allocate the expert RAM pool");
+                }
+                ggml_backend_buffer_set_usage(hp.buf.get(), GGML_BACKEND_BUFFER_USAGE_WEIGHTS);
+#if defined(__linux__)
+                void * base = ggml_backend_buffer_get_base(hp.buf.get());
+                const size_t size = ggml_backend_buffer_get_size(hp.buf.get());
+#if defined(MADV_HUGEPAGE)
+                madvise(base, size, MADV_HUGEPAGE);
+#endif
+                if (mlock(base, size) != 0) {
+                    LLAMA_LOG_WARN("%s: DuckLLM: could not lock the expert pool in RAM (raise the memlock limit)\n", __func__);
+                }
+#endif
+                hp.owner.assign(hp.n_slots, -1);
+                hp.pos.resize(hp.n_slots);
+                for (int32_t sl = 0; sl < hp.n_slots; ++sl) {
+                    hp.lru.push_back(sl);
+                    hp.pos[sl] = std::prev(hp.lru.end());
+                }
+                for (int32_t il : g.layers) {
+                    for (size_t ipx = 0; ipx < layers[il].experts.size(); ++ipx) {
+                        host_bindings[layers[il].experts[ipx]] = hp.banks[ipx];
+                    }
+                }
+                LLAMA_LOG_INFO("%s: DuckLLM locked expert pool: %d slots of %.2f MiB = %.0f MiB for %zu layers, %d read threads\n", __func__,
+                    hp.n_slots, hp.slot_bytes/1024.0/1024.0, hp.n_slots*(double) hp.slot_bytes/1024.0/1024.0, g.layers.size(), ram.n_threads);
+            }
+            pool_on = true;
+        }
+
+        // DuckLLM RAM tier: experts are read whole on demand and kept in LRU order within LLAMA_EXPERT_RAM_MIB
+        if (const char * mib = getenv("LLAMA_EXPERT_RAM_MIB"); mib != nullptr && atoll(mib) > 0 && !no_alloc) {
+            ram.budget = (size_t) atoll(mib) * 1024 * 1024;
+            if (const char * nt = getenv("LLAMA_EXPERT_RAM_THREADS"); nt != nullptr && atoi(nt) > 0) {
+                ram.n_threads = atoi(nt);
+            }
+            ram.load_maps();
+#if defined(__linux__)
+            ram.page = (size_t) sysconf(_SC_PAGESIZE);
+#endif
+            size_t total = 0;
+            for (group & g : groups) {
+                for (int32_t il : g.layers) {
+                    ram.tensors[il] = layers[il].experts;
+                    for (const ggml_tensor * w : layers[il].experts) {
+                        total += ggml_nbytes(w);
+                        // (read-ahead stays on: large prompt batches read the experts through page faults)
+                    }
+                }
+            }
+            LLAMA_LOG_INFO("%s: DuckLLM expert RAM tier: %.0f MiB budget for %.0f MiB of experts in %zu layers, %zu file maps, %d read threads\n", __func__,
+                ram.budget/1024.0/1024.0, total/1024.0/1024.0, ram.tensors.size(), ram.maps.size(), ram.n_threads);
+        }
+
         // as weights, the ops that read the banks run on the device and the slot maps are copied with the copy callback
         for (device & d : devices) {
             if (d.buf) {
@@ -723,6 +1044,11 @@ struct llama_moe_cache::impl {
         return it != bindings.end() ? it->second.cached : nullptr;
     }
 
+    ggml_tensor * get_host_experts(const ggml_tensor * w) const {
+        const auto it = host_bindings.find(w);
+        return it != host_bindings.end() ? it->second : nullptr;
+    }
+
     int64_t copy_experts(ggml_backend_t backend, const ggml_tensor * w, ggml_tensor * dst, int64_t e, int64_t last) {
         const auto it = bindings.find(w);
         if (it == bindings.end()) {
@@ -803,6 +1129,8 @@ struct llama_moe_cache::impl {
             write_trace(il, n_used);
         }
 
+        ram.touch(il, ids.data(), ids.size());
+
         // part of the misses is computed on the CPU once the cache is full, the carry keeps the share right on average
         const uint32_t share_q = has_cpu && g.lru.n_filled == g.lru.n_slots ? cpu_share_q : 0;
         auto n_cpu = [&](size_t n_miss) {
@@ -820,9 +1148,54 @@ struct llama_moe_cache::impl {
                 cpu_map[e] = -1;
             }
             l.cpu_experts.clear();
-            for (const auto & f : cpu) {
-                cpu_map[f.expert] = f.expert;
-                l.cpu_experts.push_back(f.expert);
+            if (pool_on) {
+                host_pool & hp = pools[l.ig];
+                std::vector<ram_tier::copy_job> jobs;
+                std::vector<int32_t> taken;   // slots of this layer, not to be reused for this layer
+                for (const auto & f : cpu) {
+                    const int64_t k = ram_tier::key(il, f.expert);
+                    int32_t sl;
+                    auto it = hp.where.find(k);
+                    if (it != hp.where.end()) {
+                        sl = it->second;
+                        hp.hits++;
+                    } else {
+                        // the least recently used slot that this layer is not using
+                        auto victim = std::prev(hp.lru.end());
+                        while (std::find(taken.begin(), taken.end(), *victim) != taken.end()) {
+                            GGML_ASSERT(victim != hp.lru.begin());
+                            victim = std::prev(victim);
+                        }
+                        sl = *victim;
+                        if (hp.owner[sl] >= 0) {
+                            hp.where.erase(hp.owner[sl]);
+                        }
+                        hp.owner[sl] = k;
+                        hp.where[k] = sl;
+                        hp.misses++;
+                        for (size_t ip = 0; ip < l.experts.size(); ++ip) {
+                            const ggml_tensor * w = l.experts[ip];
+                            const size_t eb = w->nb[2];
+                            auto [fd, off] = ram.locate((uintptr_t) w->data + (uintptr_t) f.expert*eb, eb);
+                            uint8_t * dst = (uint8_t *) hp.banks[ip]->data + (size_t) sl*eb;
+                            if (fd >= 0) {
+                                jobs.push_back({ fd, off, eb, dst });
+                            } else {
+                                memcpy(dst, (const uint8_t *) w->data + (size_t) f.expert*eb, eb);
+                            }
+                        }
+                    }
+                    hp.lru.splice(hp.lru.begin(), hp.lru, hp.pos[sl]);
+                    taken.push_back(sl);
+                    cpu_map[f.expert] = sl;
+                    l.cpu_experts.push_back(f.expert);
+                }
+                ram.read_into(jobs);
+            } else {
+                for (const auto & f : cpu) {
+                    cpu_map[f.expert] = f.expert;
+                    l.cpu_experts.push_back(f.expert);
+                }
             }
         }
 
@@ -864,6 +1237,16 @@ struct llama_moe_cache::impl {
             LLAMA_LOG_INFO("llama_moe_cache: %s: hits = %zu, misses = %zu (%zu on the CPU), hit rate = %.2f%%, uploaded = %.2f MiB\n",
                 name, st.hits, st.misses, st.cpu, 100.0*st.hits/n, st.bytes/1024.0/1024.0);
         };
+        for (const host_pool & hp : pools) {
+            const size_t n = hp.hits + hp.misses;
+            LLAMA_LOG_INFO("llama_moe_cache: DuckLLM locked pool: hits = %zu, misses = %zu, hit rate = %.2f%%, %d slots\n",
+                hp.hits, hp.misses, n ? 100.0*hp.hits/n : 0.0, hp.n_slots);
+        }
+        if (ram.budget > 0) {
+            const size_t n = ram.hits + ram.misses;
+            LLAMA_LOG_INFO("llama_moe_cache: DuckLLM RAM tier: hits = %zu, misses = %zu, hit rate = %.2f%%, evictions = %zu, resident = %.0f MiB\n",
+                ram.hits, ram.misses, n ? 100.0*ram.hits/n : 0.0, ram.evictions, ram.used/1024.0/1024.0);
+        }
         log("ubatch <= 8", stats_small);
         log("ubatch  > 8", stats_large);
         if (stats_copy.hits > 0) {
@@ -890,6 +1273,10 @@ ggml_tensor * llama_moe_cache::get_experts(const ggml_tensor * w) const {
     return pimpl->get_experts(w);
 }
 
+ggml_tensor * llama_moe_cache::get_host_experts(const ggml_tensor * w) const {
+    return pimpl->get_host_experts(w);
+}
+
 ggml_tensor * llama_moe_cache::get_cpu_map(int32_t il, int64_t n_tokens) const {
     return pimpl->get_cpu_map(il, n_tokens);
 }
@@ -911,6 +1298,11 @@ std::map<ggml_backend_buffer_type_t, size_t> llama_moe_cache::memory_breakdown()
     }
     if (pimpl->buf_host) {
         res[ggml_backend_buffer_get_type(pimpl->buf_host.get())] += pimpl->buf_host_size;
+    }
+    for (const auto & hp : pimpl->pools) {
+        if (hp.buf) {
+            res[ggml_backend_buffer_get_type(hp.buf.get())] += ggml_backend_buffer_get_size(hp.buf.get());
+        }
     }
     return res;
 }
