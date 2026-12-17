@@ -749,6 +749,9 @@ struct llama_moe_cache::impl {
     };
     io_pool io;
     size_t pf_pool_loads = 0, pf_pool_used = 0;
+    bool pf_auto = false;   // LLAMA_MOE_PREFETCH_AUTO: prefetch only while the SSD is not the bottleneck
+    bool pf_on = true;
+    double pf_win_wall = 0, pf_win_io = 0;   // timing at the last decision
 
     // DuckLLM rate-targeted controller (LLAMA_TARGET_TPS, or LLAMA_TARGET_TPS_FILE re-read while running):
     // keep generation at the target speed with as few pool slots (as little locked RAM) as possible.
@@ -859,6 +862,53 @@ struct llama_moe_cache::impl {
         size_t hits = 0, misses = 0;
         int32_t active = 0;                     // slots [0, active) hold memory; the rest is given back to the OS
         std::vector<bool> in_lru;
+
+        // replacement policy: plain LRU, or segmented LRU (LLAMA_EXPERT_POLICY=slru): an expert used a second time
+        // moves to a protected segment (up to prot_frac of the slots), and victims come from the probation segment
+        // first, so experts seen once cannot push out the ones that keep coming back
+        bool slru = false;
+        double prot_frac = 0.75;
+        std::vector<uint8_t> prot;
+        int32_t n_prot = 0;
+
+        // the least recently used slot not in `excl` (probation first under SLRU), -1 if none
+        int32_t pick_victim(const std::vector<int32_t> & excl) const {
+            for (int pass = slru ? 0 : 1; pass < 2; ++pass) {
+                for (auto it = lru.rbegin(); it != lru.rend(); ++it) {
+                    const int32_t sl = *it;
+                    if (pass == 0 && prot[sl]) {
+                        continue;
+                    }
+                    if (std::find(excl.begin(), excl.end(), sl) == excl.end()) {
+                        return sl;
+                    }
+                }
+            }
+            return -1;
+        }
+        void on_insert(int32_t sl) {
+            if (prot[sl]) {
+                prot[sl] = 0;
+                n_prot--;
+            }
+            lru.splice(lru.begin(), lru, pos[sl]);
+        }
+        void on_hit(int32_t sl) {
+            if (slru && !prot[sl]) {
+                prot[sl] = 1;
+                n_prot++;
+                if (n_prot > (int32_t) (prot_frac * active)) {   // demote the coldest protected expert
+                    for (auto it = lru.rbegin(); it != lru.rend(); ++it) {
+                        if (prot[*it] && *it != sl) {
+                            prot[*it] = 0;
+                            n_prot--;
+                            break;
+                        }
+                    }
+                }
+            }
+            lru.splice(lru.begin(), lru, pos[sl]);
+        }
 
         // locked memory of slot sl in every bank
         template <typename F> void each_range(int32_t sl, F && f) const {
@@ -1212,9 +1262,13 @@ struct llama_moe_cache::impl {
             }
             io.start(ram.n_threads);
             pool_on = true;
+            const char * pol = getenv("LLAMA_EXPERT_POLICY");
+            const bool use_slru = pol != nullptr && std::string(pol) == "slru";
             for (host_pool & hp : pools) {
                 hp.active = hp.n_slots;
                 hp.in_lru.assign(hp.n_slots, true);
+                hp.prot.assign(hp.n_slots, 0);
+                hp.slru = use_slru;
                 ctrl.n_max += hp.n_slots;
                 ctrl.n_min += 2*n_expert_used;
             }
@@ -1238,6 +1292,12 @@ struct llama_moe_cache::impl {
             if (const char * pr = getenv("LLAMA_DUCKLLM_PROFILE"); pr != nullptr && atoi(pr) > 0) {
                 prof.on = true;
             }
+            if (const char * pa = getenv("LLAMA_MOE_PREFETCH_AUTO"); pa != nullptr && atoi(pa) > 0) {
+                pf_auto = true;
+                pf_on = false;   // start off; turned on only when the SSD is not the bottleneck
+            }
+            LLAMA_LOG_INFO("%s: DuckLLM pool policy: %s, prefetch: %s\n", __func__, use_slru ? "segmented LRU" : "LRU",
+                pf_k == 0 ? "off" : pf_auto ? "automatic" : "on");
         }
 
         // DuckLLM RAM tier: experts are read whole on demand and kept in LRU order within LLAMA_EXPERT_RAM_MIB
@@ -1547,7 +1607,7 @@ struct llama_moe_cache::impl {
                 const auto p1 = std::chrono::steady_clock::now();
                 if (il == ctrl.first_layer && sel->src[0]->ne[1] == 1) {
                     ctrl_tick();
-                    if (prof.on) {
+                    {
                         if (prof.have_tok) {
                             const double dt = std::chrono::duration<double>(p0 - prof.t_tok).count();
                             if (dt < 30.0) {
@@ -1557,7 +1617,24 @@ struct llama_moe_cache::impl {
                         }
                         prof.t_tok = p0;
                         prof.have_tok = true;
-                        if (prof.tokens > 0 && prof.tokens % 32 == 0) {
+                        if (pf_auto && prof.tokens > 0 && prof.tokens % 16 == 0) {
+                            const double wall = prof.token_wall - pf_win_wall;
+                            const double io_t = (prof.wait_prefetch + prof.demand) - pf_win_io;
+                            const double comp = wall - io_t;
+                            const bool was = pf_on;
+                            if (!pf_on && io_t < 0.8*comp) {
+                                pf_on = true;    // compute dominates: overlapping reads with it pays
+                            } else if (pf_on && io_t > 1.2*comp) {
+                                pf_on = false;   // the SSD is the bottleneck: extra reads only cost
+                            }
+                            if (pf_on != was) {
+                                LLAMA_LOG_INFO("DuckLLM: prefetch %s (last 16 tokens: %.2f s SSD waits vs %.2f s compute per token)\n",
+                                    pf_on ? "on" : "off", io_t/16, comp/16);
+                            }
+                            pf_win_wall = prof.token_wall;
+                            pf_win_io = prof.wait_prefetch + prof.demand;
+                        }
+                        if (prof.on && prof.tokens > 0 && prof.tokens % 32 == 0) {
                             const double n = (double) prof.tokens;
                             LLAMA_LOG_INFO("DuckLLM profile per token: %.3f s total = %.3f waiting for prefetch + %.3f demand reads (%.1f experts) + %.3f pool bookkeeping + %.3f compute/other\n",
                                 prof.token_wall/n, prof.wait_prefetch/n, prof.demand/n, prof.demand_experts/n, prof.bookkeeping/n,
@@ -1565,7 +1642,7 @@ struct llama_moe_cache::impl {
                         }
                     }
                 }
-                if (prof.on && sel->src[0]->ne[1] == 1) {
+                if (sel->src[0]->ne[1] == 1) {
                     prof.wait_prefetch += std::chrono::duration<double>(p1 - p0).count();
                 }
                 host_pool & hp = pools[l.ig];
@@ -1585,14 +1662,11 @@ struct llama_moe_cache::impl {
                             pf_pool_used++;
                             pf_pending_keys.erase(pk);
                         }
+                        hp.on_hit(sl);
                     } else {
-                        // the least recently used slot that this layer is not using
-                        auto victim = std::prev(hp.lru.end());
-                        while (std::find(taken.begin(), taken.end(), *victim) != taken.end()) {
-                            GGML_ASSERT(victim != hp.lru.begin());
-                            victim = std::prev(victim);
-                        }
-                        sl = *victim;
+                        // the least recently used slot that this layer is not using (probation first under SLRU)
+                        sl = hp.pick_victim(taken);
+                        GGML_ASSERT(sl >= 0);
                         if (hp.owner[sl] >= 0) {
                             hp.where.erase(hp.owner[sl]);
                         }
@@ -1610,8 +1684,8 @@ struct llama_moe_cache::impl {
                                 memcpy(dst, (const uint8_t *) w->data + (size_t) f.expert*eb, eb);
                             }
                         }
+                        hp.on_insert(sl);
                     }
-                    hp.lru.splice(hp.lru.begin(), hp.lru, hp.pos[sl]);
                     taken.push_back(sl);
                     cpu_map[f.expert] = sl;
                     l.cpu_experts.push_back(f.expert);
@@ -1620,10 +1694,10 @@ struct llama_moe_cache::impl {
                 io.submit(jobs);
                 io.wait_all();
                 const auto p3 = std::chrono::steady_clock::now();
-                if (pred != nullptr && pf_k > 0) {
+                if (pred != nullptr && pf_k > 0 && (!pf_auto || pf_on)) {
                     pool_prefetch_next(il, taken);
                 }
-                if (prof.on && sel->src[0]->ne[1] == 1) {
+                if (sel->src[0]->ne[1] == 1) {
                     prof.demand += std::chrono::duration<double>(p3 - p2).count();
                     prof.demand_experts += (int64_t) (jobs.size() / std::max<size_t>(l.experts.size(), 1));
                     prof.bookkeeping += std::chrono::duration<double>((p2 - p1) + (std::chrono::steady_clock::now() - p3)).count();
@@ -1742,6 +1816,10 @@ struct llama_moe_cache::impl {
                     hp.lru.erase(hp.pos[sl]);
                     hp.in_lru[sl] = false;
                 }
+                if (hp.prot[sl]) {
+                    hp.prot[sl] = 0;
+                    hp.n_prot--;
+                }
 #if defined(__linux__)
                 hp.each_range(sl, [&](uint8_t * p, size_t n) {
                     const uintptr_t a = ((uintptr_t) p + pg - 1) & ~(uintptr_t) (pg - 1);
@@ -1857,21 +1935,17 @@ struct llama_moe_cache::impl {
             if (hp2.where.count(k)) {
                 continue;
             }
-            auto victim = std::prev(hp2.lru.end());
-            while (std::find(used.begin(), used.end(), *victim) != used.end()) {
-                if (victim == hp2.lru.begin()) {
-                    return;
-                }
-                victim = std::prev(victim);
+            const int32_t sl = hp2.pick_victim(used);
+            if (sl < 0) {
+                break;
             }
-            const int32_t sl = *victim;
             if (hp2.owner[sl] >= 0) {
                 hp2.where.erase(hp2.owner[sl]);
                 pf_pending_keys.erase(hp2.owner[sl]);
             }
             hp2.owner[sl] = k;
             hp2.where[k] = sl;
-            hp2.lru.splice(hp2.lru.begin(), hp2.lru, hp2.pos[sl]);
+            hp2.on_insert(sl);
             used.push_back(sl);
             pf_pending_keys[k] = true;
             pf_pool_loads++;
