@@ -50,3 +50,11 @@ RAM pool.
 | `LLAMA_MOE_PREFETCH`, `LLAMA_MOE_PREFETCH_AUTO` | Next-layer prefetch (tested and rejected on SSD-bound machines) |
 
 `NOTES.md` and `duckllm/` hold the earlier experiments: the expert-prediction analysis and the test scripts.
+
+## License
+The two kinds of code here are under different terms (see `NOTICE`):
+- **llama.cpp code:** MIT License, copyright the ggml authors (`LICENSE`).
+- **DuckLLM changes:** copyright © 2026 Shreyaan Pathak, all rights reserved. They are not covered by the MIT License,
+  and no license is granted unless agreed separately.
+
+Patent pending: U.S. Provisional Patent Application No. 64/223,104.

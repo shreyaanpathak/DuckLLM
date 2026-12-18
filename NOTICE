@@ -1,0 +1,17 @@
+DuckLLM
+
+This repository contains two kinds of code under different terms.
+
+1. llama.cpp
+   The upstream llama.cpp code is Copyright (c) 2023-2026 The ggml authors. It is licensed under the MIT License; see
+   LICENSE. That license applies only to the upstream llama.cpp code.
+
+2. DuckLLM changes
+   The DuckLLM changes are Copyright (c) 2026 Shreyaan Pathak. All rights reserved.
+   - They are the commits on top of the upstream llama.cpp history, and the files and code they add or change.
+   - They include the expert memory tier, the locked expert pool, direct expert reads, the rate-targeted controller,
+     cache-aware expert routing, the DuckLLM profiling and settings, and the duckllm/ tools and scripts.
+   - No license is granted to use, copy, modify, distribute or practise them unless agreed separately in writing.
+   - The MIT License in LICENSE does not apply to them.
+
+Patent pending: U.S. Provisional Patent Application No. 64/223,104.
