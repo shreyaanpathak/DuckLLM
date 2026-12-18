@@ -21,6 +21,9 @@ file(GLOB EXTRA_LICENSES "${PROJECT_SOURCE_DIR}/licenses/LICENSE-*")
 foreach(FILE_PATH ${EXTRA_LICENSES})
     get_filename_component(FILE_NAME "${FILE_PATH}" NAME)
     string(REGEX REPLACE "^LICENSE-" "" NAME "${FILE_NAME}")
+    if(NAME STREQUAL "llama.cpp")
+        continue() # already added by the top-level CMakeLists.txt
+    endif()
     license_add_file("${NAME}" "${FILE_PATH}")
 endforeach()
 

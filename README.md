@@ -69,7 +69,7 @@ RAM pool.
 
 ## License
 The two kinds of code here are under different terms (see `NOTICE`):
-- **llama.cpp code:** MIT License, copyright the ggml authors (`LICENSE`).
+- **llama.cpp code:** MIT License, copyright the ggml authors (`licenses/LICENSE-llama.cpp`).
 - **DuckLLM changes:** copyright © 2026 Shreyaan Pathak, all rights reserved. They are not covered by the MIT License,
   and no license is granted unless agreed separately.
 

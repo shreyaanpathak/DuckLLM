@@ -197,7 +197,8 @@ llama_option_depr(WARNING     LLAMA_CANN                GGML_CANN)
 llama_option_depr(WARNING     LLAMA_CURL)
 
 include("cmake/license.cmake")
-license_add_file("llama.cpp" "LICENSE")
+license_add_file("DuckLLM" "LICENSE")
+license_add_file("llama.cpp" "licenses/LICENSE-llama.cpp")
 
 #
 # compile options
