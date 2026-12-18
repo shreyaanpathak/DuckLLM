@@ -1,134 +1,76 @@
-# llama.cpp
+# DuckLLM
 
-![llama](https://raw.githubusercontent.com/ggml-org/llama.brand/refs/heads/master/cover/llama-cpp/cover-llama-cpp-dark.svg)
+DuckLLM is an inference engine for running mixture-of-experts language models much larger than a machine's memory,
+at the pace a person can follow. On a laptop-class machine with 32 GB of RAM it runs a 235-billion-parameter model at
+about 1.25 tokens per second, against 0.19 tokens per second for the unmodified engine. It is the engine behind
+DuckyCode.
 
-<div align="center">
+DuckLLM is built on [llama.cpp](https://github.com/ggml-org/llama.cpp). Its model formats, tools and server API are
+unchanged; see the upstream README for them.
 
-<b>LLM inference in C/C++</b>
+## What it adds
+- **Expert RAM tier.** After each MoE layer's router picks its experts, any that are not in memory are read whole
+  from the model file with parallel reads, then computed. Whole experts are kept in least-recently-used order.
+- **Locked expert pool.** The cached experts live in pinned memory that only DuckLLM evicts, so the operating system
+  cannot drop them behind its back. Missed experts are computed on the CPU from the pool, not copied to the GPU.
+- **Direct reads.** Experts are read with O_DIRECT through an aligned bounce buffer, using persistent worker threads.
+  This skips the OS file cache, so no second copy is kept. If O_DIRECT fails, plain reads are used.
+- **Rate-targeted controller.** Given a target speed, it keeps generation at that speed. A stack-distance histogram
+  predicts the miss rate for every pool size, the SSD is calibrated at start-up, and the pool can be resized, giving
+  memory back to the OS and backing off when memory is short.
+- **Per-token profile:** time spent on SSD reads, pool bookkeeping and compute.
 
-[![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](https://opensource.org/licenses/MIT)
-[![Release](https://img.shields.io/github/v/release/ggml-org/llama.cpp?filter=v*&color=brightgreen)](https://github.com/ggml-org/llama.cpp/releases?q=tag:v0)
-[![Nightly](https://img.shields.io/github/v/release/ggml-org/llama.cpp?label=nightly&filter=b*&color=orange)](https://github.com/ggml-org/llama.cpp/releases?q=b)
-[![Server](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/server.yml?label=Server)](https://github.com/ggml-org/llama.cpp/actions/workflows/server.yml)
-[![Docker](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/docker.yml?label=Docker)](https://github.com/ggml-org/llama.cpp/actions/workflows/docker.yml)
-[![Winget](https://img.shields.io/github/actions/workflow/status/ggml-org/llama.cpp/winget.yml?label=Winget)](https://github.com/ggml-org/llama.cpp/actions/workflows/winget.yml)
+## Results
+Measured on a laptop stand-in (32 GB of RAM with no spare file cache, a laptop-class Gen4 NVMe SSD, 8 CPU cores,
+about 8 GB of GPU memory) with Qwen3-235B-A22B Q4_K_M:
 
-[ggml](https://github.com/ggml-org/ggml) / [ops](https://github.com/ggml-org/llama.cpp/blob/master/docs/ops.md) / [maintainer PRs](https://github.com/ggml-org/llama.cpp/pulls?q=is%3Apr%20is%3Aopen%20draft%3AFalse%20(author%3Asanmai%20OR%20author%3Argerganov%20OR%20author%3AKitaitiMakoto%20OR%20author%3Adanbev%20OR%20author%3Aaldehir%20OR%20author%3Amax-krasnyansky%20OR%20author%3ACISC%20OR%20author%3Aggerganov%20OR%20author%3Aam17an%20OR%20author%3Ajhen0409%20OR%20author%3Abartowski1182%20OR%20author%3Anikwen%20OR%20author%3Ahipudding%20OR%20author%3Aravi9%20OR%20author%3AServeurpersoCom%20OR%20author%3Athelittlefireman%20OR%20author%3Apwilkin%20OR%20author%3Areeselevine%20OR%20author%3Angxson%20OR%20author%3Ajeffbolznv%20OR%20author%3Amarty1885%20OR%20author%3A0cc4m%20OR%20author%3ATitaniumtown%20OR%20author%3Aangt%20OR%20author%3AIMbackK%20OR%20author%3Aarthw%20OR%20author%3AJohannesGaessler%20OR%20author%3AORippler%20OR%20author%3Aruixiang63%20OR%20author%3Axctan%20OR%20author%3AmasterFoad%20OR%20author%3Aallozaur%20OR%20author%3AAndreas-Krebbel%20OR%20author%3Ayomaytk%20OR%20author%3Aaendk%20OR%20author%3Awine99%20OR%20author%3Agaugarg-nv%20OR%20author%3Ataronaeo%20OR%20author%3Aforforever73%20OR%20author%3Achaxu01%20OR%20author%3Alhez%20OR%20author%3AAlekseiNikiforovIBM%20OR%20author%3Anetrunnereve%20OR%20author%3Afairydreaming%20OR%20author%3Aynankani)%20sort%3Aupdated-desc) / [dev stats](https://github.com/ggml-org/llama.cpp-dev) / [lib llama API](https://github.com/ggml-org/llama.cpp/issues/9289) / [llama-server REST API](https://github.com/ggml-org/llama.cpp/issues/9291)
+| Configuration | Generation |
+|---|---|
+| Unmodified llama.cpp (OS file cache) | 0.19 tok/s |
+| Expert RAM tier over the OS file cache | 0.66 tok/s |
+| Locked pool, plain reads | about 1.0 tok/s |
+| **Locked pool, direct reads** | **1.24–1.27 tok/s** |
 
-</div>
+Each token spends about 0.64 s on SSD reads and 0.18 s on compute. Prompt reading goes from 11 to 35–42 tok/s with
+`-b 2048 -ub 2048`.
 
-## Quick start
-
-A few options to get `llama.cpp` installed on your machine:
-
-```bash
-# curl
-curl -LsSf https://llama.app/install.sh | sh
-
-# powershell
-irm https://llama.app/install.ps1 | iex
+## Build
+```
+cmake -B build -DGGML_CUDA=ON -DLLAMA_OPENSSL=OFF -DLLAMA_CURL=OFF \
+      -DCMAKE_CUDA_ARCHITECTURES="80-virtual;86-real;89-real"
+cmake --build build -j --target llama-server
 ```
 
-- Visit https://llama.app and follow the instructions
-- Run with Docker - see our [Docker documentation](docs/docker.md)
-- Download pre-built binaries from the [releases page](https://github.com/ggml-org/llama.cpp/releases)
-- Build from source by cloning this repository - check out [our build guide](docs/build.md)
-
-Once installed:
-
-```sh
-# Download and run a model directly from Hugging Face
-llama cli -hf ggml-org/Qwen3.5-0.8B-GGUF
-
-# Launch OpenAI-compatible API server
-llama serve -hf ggml-org/Qwen3.5-0.8B-GGUF
+## Run
 ```
+LLAMA_EXPERT_POOL_MIB=18432 LLAMA_EXPERT_RAM_THREADS=16 \
+  build/bin/llama-server -m model.gguf -ngl 99 -cmoe -t 8 -c 8192 \
+  --moe-cache-mib 900 --moe-cache-cpu-share 1.0 -b 2048 -ub 2048
+```
+`--moe-cache-mib 900` is the smallest GPU cache the MoE cache code accepts. All experts are still computed from the
+RAM pool.
 
-<table align="center">
-    <tr>
-        <td align="center" width=50%>
-            <img width="1310" height="888" alt="VLM session with `llama cli`" src="https://github.com/user-attachments/assets/88726b48-1713-48aa-a525-95a02e78afc4" />
-            <i>VLM session with <b>llama cli</b></i>
-        </td>
-        <td align="center">
-            <img width="1392" height="958" alt="Built-in web UI against `llama serve` running Qwen 3.6" src="https://github.com/user-attachments/assets/b402f972-2e32-4def-8771-8d849f08cf2e" />
-            <i>Built-in web UI against <b>llama serve</b></i>
-        </td>
-    </tr>
-<table>
+| Variable | Meaning |
+|---|---|
+| `LLAMA_EXPERT_POOL_MIB` | Size of the locked expert pool |
+| `LLAMA_EXPERT_RAM_THREADS` | Read workers (16 was measured faster than 8) |
+| `LLAMA_EXPERT_DIRECT` | `0` for plain reads instead of direct reads (default: direct) |
+| `LLAMA_TARGET_TPS` / `LLAMA_TARGET_TPS_FILE` | Target speed for the controller; the file is re-read while running |
+| `LLAMA_RESERVE_MIB` | Memory to leave free for other programs |
+| `LLAMA_DUCKLLM_PROFILE` | `1` logs the per-token profile |
+| `LLAMA_EXPERT_POLICY` | `slru` for segmented LRU (tested and rejected: fewer hits) |
+| `LLAMA_MOE_PREFETCH`, `LLAMA_MOE_PREFETCH_AUTO` | Next-layer prefetch (tested and rejected on SSD-bound machines) |
 
-## Description
+## Repository
+- **`main`:** the current engine. The DuckLLM changes are the commits on top of the upstream llama.cpp history, mainly
+  in `src/llama-moe-cache.cpp`.
+- **`duckllm` branch:** the earlier work on next-layer expert prediction.
+- **`NOTES.md` and `duckllm/`:** the expert-prediction analysis and the test scripts.
 
-The main goal of `llama.cpp` is to enable LLM (and VLM) inference with minimal setup and state-of-the-art performance on
-a wide range of hardware - locally and in the cloud.
+## License
+The two kinds of code here are under different terms (see `NOTICE`):
+- **llama.cpp code:** MIT License, copyright the ggml authors (`LICENSE`).
+- **DuckLLM changes:** copyright © 2026 Shreyaan Pathak, all rights reserved. They are not covered by the MIT License,
+  and no license is granted unless agreed separately.
 
-- Plain C/C++ implementation without any dependencies
-- Apple silicon is a first-class citizen - optimized via ARM NEON, Accelerate and Metal frameworks
-- AVX, AVX2, AVX512 and AMX support for x86 architectures
-- RVV, ZVFH, ZFH, ZICBOP and ZIHINTPAUSE support for RISC-V architectures
-- 1.5-bit, 2-bit, 3-bit, 4-bit, 5-bit, 6-bit, and 8-bit integer quantization for faster inference and reduced memory use
-- Custom CUDA kernels for running LLMs on NVIDIA GPUs (support for AMD GPUs via HIP and Moore Threads GPUs via MUSA)
-- Vulkan and SYCL backend support
-- CPU+GPU hybrid inference to partially accelerate models larger than the total VRAM capacity
-
-The `llama.cpp` project is build on top of the [ggml](https://github.com/ggml-org/ggml) library.
-
-## Supported backends
-
-| Backend | Target devices |
-| --- | --- |
-| [BLAS](docs/build.md#blas-build) | All |
-| [BLIS](docs/backend/BLIS.md) | All |
-| [CANN](docs/build.md#cann) | Huawei Ascend NPU |
-| [CUDA](docs/build.md#cuda) | Nvidia GPU |
-| [HIP](docs/build.md#hip) | AMD GPU |
-| [Hexagon](docs/backend/snapdragon/README.md) | Snapdragon |
-| [IBM zDNN](docs/backend/zDNN.md) | IBM Z & LinuxONE |
-| [MUSA](docs/build.md#musa) | Moore Threads GPU |
-| [Metal](docs/build.md#metal-build) | Apple Silicon |
-| [OpenCL](docs/backend/OPENCL.md) | Adreno GPU |
-| [OpenVINO [In Progress]](docs/backend/OPENVINO.md) | Intel CPUs, GPUs, and NPUs |
-| [RPC](https://github.com/ggml-org/llama.cpp/tree/master/tools/rpc) | All |
-| [SYCL](docs/backend/SYCL.md) | Intel GPU |
-| [VirtGPU](docs/backend/VirtGPU.md) | VirtGPU APIR |
-| [Vulkan](docs/build.md#vulkan) | GPU |
-| [WebGPU](docs/build.md#webgpu) | All |
-| [ZenDNN](docs/build.md#zendnn) | AMD CPU |
-
-## Documentation
-
-#### Tools
-
-- [cli](tools/cli/README.md)
-- [completion](tools/completion/README.md)
-- [server](tools/server/README.md)
-- [GBNF grammars](grammars/README.md)
-
-#### Development
-
-- [How to build](docs/build.md)
-- [Running on Docker](docs/docker.md)
-- [Build on Android](docs/android.md)
-- [Multi-GPU usage](docs/multi-gpu.md)
-- [Performance troubleshooting](docs/development/token_generation_performance_tips.md)
-- [GGML tips & tricks](https://github.com/ggml-org/llama.cpp/wiki/GGML-Tips-&-Tricks)
-- [XCFramework](docs/xcframework.md)
-- [Completions](docs/completions.md)
-- [Models](docs/models.md)
-- [Release process](docs/release.md)
-
-## Contributing
-
-- Contributors can open PRs
-- Collaborators will be invited based on contributions
-- Maintainers can push to branches in the `llama.cpp` repo and merge PRs into the `master` branch
-- Any help with managing issues, PRs and projects is very appreciated!
-- Read the [CONTRIBUTING.md](CONTRIBUTING.md) for more information
-
-## Acknowledgements
-
-- [yhirose/cpp-httplib](https://github.com/yhirose/cpp-httplib) - Single-header HTTP server, used by `llama-server` - MIT license
-- [nothings/stb](https://github.com/nothings/stb) - Single-header image format decoder, used by multimodal subsystem - Public domain
-- [nlohmann/json](https://github.com/nlohmann/json) - Single-header JSON library, used by various tools/examples - MIT License
-- [mackron/miniaudio](https://github.com/mackron/miniaudio) - Single-header audio format decoder, used by multimodal subsystem - Public domain
-- [sheredom/subprocess.h](https://github.com/sheredom/subprocess.h) - Single-header process launching solution for C and C++ - Public domain
+Patent pending: U.S. Provisional Patent Application No. 64/223,104.
